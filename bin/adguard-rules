@@ -1,0 +1,89 @@
+#!/usr/bin/bash
+# Adds or removes one allow rule in AdGuard's user rules file, then restarts
+# the proxy unit if it is running, because AdGuard only reads that file when
+# it starts.
+#
+# The only file written is ~/.local/share/adguard-cli/user.txt, through a
+# temporary file beside it and a rename, so a failed write cannot truncate it.
+# Every other line in the file is kept as it is.
+#
+# Usage: adguard-rules allow|remove <domain> [unit]
+set -uo pipefail
+LC_ALL=C
+export LC_ALL
+
+action="${1:-}"
+host="${2:-}"
+unit="${3:-adguard-cli.service}"
+
+case "$action" in allow|remove) ;; *) echo 'usage: adguard-rules allow|remove <domain> [unit]' >&2; exit 2 ;; esac
+case "$unit" in
+  -*|''|*[!A-Za-z0-9_.@:-]*) echo 'invalid unit name' >&2; exit 2 ;;
+esac
+[ "${#unit}" -le 72 ] && [[ "$unit" == *.service ]] || { echo 'invalid unit name' >&2; exit 2; }
+
+# A plain lower-case host name or IPv4 address: labels of letters, digits and
+# hyphens joined by dots. Nothing that could read as rule syntax gets through.
+valid=true
+[ "${#host}" -ge 3 ] && [ "${#host}" -le 253 ] || valid=false
+[[ "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || valid=false
+[ "$valid" = true ] || { echo 'not a valid domain' >&2; exit 2; }
+
+file="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli/user.txt"
+# A symlinked rules file is written through the link, not replaced by a copy.
+target=$(/usr/bin/realpath -m -- "$file") || { echo 'cannot resolve the user rules file' >&2; exit 1; }
+dir=$(/usr/bin/dirname -- "$target")
+[ -d "$dir" ] || { echo 'AdGuard data directory not found' >&2; exit 1; }
+[ ! -e "$target" ] || [ -f "$target" ] || { echo 'the user rules file is not a regular file' >&2; exit 1; }
+
+# The three ways this domain can already be allowed (see adguard-blocked).
+forms=("@@||$host^" "@@||$host^\$important" "@@||$host^\$important,document")
+
+tmp=$(/usr/bin/mktemp -- "$dir/user.txt.XXXXXX") || { echo 'cannot write beside the user rules file' >&2; exit 1; }
+trap '/usr/bin/rm -f -- "$tmp"' EXIT
+
+changed=false
+if [ "$action" = allow ]; then
+  already=false
+  if [ -f "$target" ]; then
+    for form in "${forms[@]}"; do
+      /usr/bin/tr -d '\r' < "$target" | /usr/bin/grep -qFx -- "$form" && already=true
+    done
+  fi
+  if [ "$already" = false ]; then
+    {
+      if [ -s "$target" ]; then
+        /usr/bin/cat -- "$target"
+        # Start the new rule on its own line.
+        [ -z "$(/usr/bin/tail -c 1 -- "$target")" ] || echo
+      fi
+      printf '%s\n' "${forms[1]}"
+    } > "$tmp" || { echo 'could not write the user rules' >&2; exit 1; }
+    changed=true
+  fi
+else
+  if [ -f "$target" ]; then
+    /usr/bin/awk -v a="${forms[0]}" -v b="${forms[1]}" -v c="${forms[2]}" '
+      { line = $0; sub(/\r$/, "", line) }
+      line == a || line == b || line == c { dropped = 1; next }
+      { print }
+      END { exit dropped ? 0 : 3 }' "$target" > "$tmp"
+    case $? in
+      0) changed=true ;;
+      3) ;;
+      *) echo 'could not read the user rules' >&2; exit 1 ;;
+    esac
+  fi
+fi
+
+[ "$changed" = true ] || exit 0
+
+if [ -f "$target" ]; then
+  /usr/bin/chmod --reference="$target" -- "$tmp" 2>/dev/null
+else
+  /usr/bin/chmod 644 -- "$tmp"
+fi
+/usr/bin/mv -f -- "$tmp" "$target" || { echo 'could not replace the user rules file' >&2; exit 1; }
+
+# try-restart leaves a stopped proxy stopped; it reads the rules when started.
+/usr/bin/systemctl --user try-restart -- "$unit" || { echo "rule saved, but $unit did not restart" >&2; exit 1; }

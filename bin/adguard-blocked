@@ -1,0 +1,78 @@
+#!/usr/bin/bash
+# Prints one JSON object: the domains AdGuard blocked most often in the last
+# ten minutes or today, and the domains the user rules allow.
+# Called by Service.qml only while the panel's Blocked tab is showing.
+#
+# Reads AdGuard's access log and its user rules file; writes nothing. Of each
+# blocked log line only the host is taken, never the path, the app or the
+# address, and only the eight most blocked hosts are printed.
+#
+# Usage: adguard-blocked [recent|today]
+set -uo pipefail
+LC_ALL=C
+export LC_ALL
+
+TOP=8
+MAX_ALLOWED=50
+window="${1:-recent}"
+case "$window" in recent|today) ;; *) echo 'invalid window' >&2; exit 2 ;; esac
+
+data="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli"
+log="$data/logs/access.log"
+rules="$data/user.txt"
+
+today=$(/usr/bin/date +%d.%m.%Y)
+midnight=$(/usr/bin/date -d 'today 00:00' +%s)
+# Log lines carry local time as HH:MM:SS.micros, which sorts as text.
+cutoff="00:00:00"
+if [ "$window" = recent ]; then
+  ago=$(/usr/bin/date -d '10 minutes ago' '+%d.%m.%Y %H:%M:%S')
+  [ "${ago%% *}" = "$today" ] && cutoff="${ago##* }"
+fi
+
+# Rotated logs written to today can still hold today's lines.
+files=()
+for n in 9 8 7 6 5 4 3 2 1; do
+  f="$log.$n"
+  [ -r "$f" ] || continue
+  mtime=$(/usr/bin/stat -c %Y -- "$f" 2>/dev/null) || continue
+  [[ "$mtime" =~ ^[0-9]+$ ]] && [ "$mtime" -ge "$midnight" ] && files+=("$f")
+done
+[ -r "$log" ] && files+=("$log")
+
+domains='[]'
+if [ "${#files[@]}" -gt 0 ]; then
+  domains=$(/usr/bin/cat -- "${files[@]}" 2>/dev/null | /usr/bin/awk -v today="$today" -v cutoff="$cutoff" '
+      substr($0, 1, 10) != today || $2 < cutoff { next }
+      {
+        cut = index($0, " -- "); line = cut ? substr($0, 1, cut) : $0
+        if (!match(line, / BLOCKED [0-9]+ ID=[0-9]+/)) next
+        # After the timestamp comes the quoted app name, which may hold
+        # escaped spaces, then protocol, method and the host or URL.
+        if (!match(line, /^[0-9.]+ [0-9:.]+ "[^"]*" +/)) next
+        split(substr(line, RLENGTH + 1), field, " ")
+        host = tolower(field[3])
+        sub(/^[a-z0-9+.-]+:\/\//, "", host); sub(/[\/?#].*$/, "", host)
+        sub(/:[0-9]+$/, "", host); sub(/\.$/, "", host)
+        if (length(host) > 253 || index(host, ".") == 0) next
+        if (host !~ /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/) next
+        seen[host]++
+      }
+      END { for (host in seen) printf "%d\t%s\n", seen[host], host }' \
+    | /usr/bin/sort -t "$(printf '\t')" -k1,1nr -k2,2 | /usr/bin/head -n "$TOP" \
+    | /usr/bin/jq -Rcn '[inputs | split("\t") | select(length == 2) | {host: .[1], count: (.[0] | tonumber)}]')
+  [ -n "$domains" ] || domains='[]'
+fi
+
+# Allow rules this plugin (`$important`) or adguard-tray (`$important,document`)
+# wrote, or the plain form.
+allowed='[]'
+if [ -r "$rules" ]; then
+  allowed=$(/usr/bin/head -c 262144 -- "$rules" | /usr/bin/tr -d '\r' \
+    | /usr/bin/sed -nE 's/^@@\|\|([a-z0-9]([a-z0-9.-]*[a-z0-9])?)\^(\$important(,document)?)?$/\1/p' \
+    | /usr/bin/awk '!seen[$0]++' | /usr/bin/head -n "$MAX_ALLOWED" | /usr/bin/jq -Rcn '[inputs]')
+  [ -n "$allowed" ] || allowed='[]'
+fi
+
+/usr/bin/jq -cn --arg window "$window" --argjson domains "$domains" --argjson allowed "$allowed" \
+  '{window:$window, domains:$domains, allowed:$allowed}'

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "ram.adguard",
   "name": "AdGuard",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ram",
   "license": "MIT",
-  "description": "AdGuard CLI status in the bar: shows whether the ad-blocking proxy is running, toggles the user service, and controls whether it starts at boot.",
+  "description": "AdGuard CLI in the bar: shows whether the ad-blocking proxy is running, toggles the user service, counts the ads and trackers blocked today and in total, lists the most blocked domains with one-click allow, and switches filter lists.",
   "kinds": [
     "bar-widget"
   ],
@@ -14,7 +14,7 @@
   },
   "barWidget": {
     "displayName": "AdGuard",
-    "description": "Start or stop the AdGuard CLI proxy service and choose whether it starts on the next boot.",
+    "description": "Start or stop the AdGuard CLI proxy, see what it blocks, allow a blocked domain, switch DNS filtering and filter lists, and update AdGuard CLI.",
     "category": "Network",
     "aliases": [
       "adguard",
@@ -26,7 +26,9 @@
     "defaultSection": "right",
     "defaults": {
       "unit": "adguard-cli.service",
-      "refreshIntervalSec": 10
+      "refreshIntervalSec": 10,
+      "showStats": true,
+      "notify": true
     },
     "schema": [
       {
@@ -44,6 +46,20 @@
         "max": 600,
         "step": 1,
         "defaultValue": 10
+      },
+      {
+        "key": "showStats",
+        "type": "boolean",
+        "label": "Show blocked-request counts",
+        "description": "Count blocked ads, trackers and threats from AdGuard's access log.",
+        "defaultValue": true
+      },
+      {
+        "key": "notify",
+        "type": "boolean",
+        "label": "Notify when the proxy stops",
+        "description": "Send a desktop notification when the proxy service fails or stops unexpectedly.",
+        "defaultValue": true
       }
     ]
   }

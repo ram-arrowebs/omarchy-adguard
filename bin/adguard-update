@@ -1,0 +1,55 @@
+#!/usr/bin/bash
+# Updates AdGuard CLI. Meant to run in a terminal, which the panel's Update
+# button opens: the output is shown as it happens, and AdGuard's installer can
+# ask for a password there if it needs one. This script asks for none itself.
+#
+# AdGuard refuses to update while its proxy is running, so the user unit is
+# stopped first and started again afterwards, whether the update succeeded,
+# failed or was interrupted.
+#
+# Usage: adguard-update [unit]
+set -uo pipefail
+LC_ALL=C
+export LC_ALL
+
+unit="${1:-adguard-cli.service}"
+case "$unit" in
+  -*|''|*[!A-Za-z0-9_.@:-]*) echo 'invalid unit name' >&2; exit 2 ;;
+esac
+[ "${#unit}" -le 72 ] && [[ "$unit" == *.service ]] || { echo 'invalid unit name' >&2; exit 2; }
+
+# AdGuard installs its launcher at a fixed place; nothing is resolved via PATH.
+cli=""
+for candidate in /usr/local/bin/adguard-cli /usr/bin/adguard-cli; do
+  [ -x "$candidate" ] && { cli="$candidate"; break; }
+done
+[ -n "$cli" ] || { echo 'adguard-cli is not installed' >&2; exit 1; }
+
+version() { "$cli" --version 2>/dev/null | /usr/bin/head -n 1; }
+
+echo "Installed: $(version)"
+
+was_active=false
+restore() {
+  [ "$was_active" = true ] || return 0
+  was_active=false
+  echo
+  echo "Starting $unit…"
+  /usr/bin/systemctl --user start -- "$unit" || echo "Could not start $unit" >&2
+}
+trap restore EXIT
+
+if /usr/bin/systemctl --user is-active --quiet -- "$unit"; then
+  echo "Stopping $unit (AdGuard does not update while the proxy runs)…"
+  /usr/bin/systemctl --user stop -- "$unit" || { echo "Could not stop $unit" >&2; exit 1; }
+  was_active=true
+fi
+
+echo
+"$cli" update --verbose
+code=$?
+
+restore
+echo
+echo "Installed: $(version)"
+exit "$code"

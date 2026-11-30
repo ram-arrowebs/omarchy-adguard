@@ -2,9 +2,12 @@
 # Prints one JSON object describing the adguard-cli user unit and proxy.
 # Called by Service.qml on a timer and after every action.
 #
-# Everything here runs as the user: `systemctl --user` and `adguard-cli
-# status`. Fixed executable paths, a byte cap on every child's output, and a
-# deadline on the one command that talks to another process.
+# Everything here runs as the user: `systemctl --user`, `adguard-cli status`,
+# `--version` and `filters list`, and a read of AdGuard's own access log. Fixed
+# executable paths, a byte cap on every command's output, and a deadline on
+# the commands that talk to another process.
+#
+# Usage: adguard-state [unit] [inode|nostats] [offset]
 set -uo pipefail
 LC_ALL=C
 export LC_ALL
@@ -39,6 +42,16 @@ if [ -n "$cli" ]; then
   status=$(bounded "$cli" status | /usr/bin/sed 's/\x1b\[[0-9;]*m//g')
   [ "${#status}" -le "$MAX" ] || status=""
 fi
+# The installed version, and the newer one adguard-cli announces after any
+# command once its own update check has found one.
+version=""
+update=""
+if [ -n "$cli" ]; then
+  line=$(bounded "$cli" --version | /usr/bin/head -n 1)
+  [[ "$line" =~ ^AdGuard\ CLI\ v([0-9]{1,4}(\.[0-9]{1,6}){1,3})$ ]] && version="${BASH_REMATCH[1]}"
+  line=$(/usr/bin/grep -m 1 -E 'AdGuard CLI v[0-9.]+ is now available' <<<"$status")
+  [[ "$line" =~ AdGuard\ CLI\ v([0-9]{1,4}(\.[0-9]{1,6}){1,3})\ is\ now\ available ]] && update="${BASH_REMATCH[1]}"
+fi
 proxy_running=false
 [[ "$status" == *"is running"* ]] && proxy_running=true
 
@@ -58,10 +71,124 @@ socks=$(address_after 'SOCKS5 proxy is listening on')
 auto=$(word_after 'System-wide automatic filtering is')
 dns=$(word_after 'System-wide DNS filtering is')
 
+# The installed filter lists: ID, whether it is switched on, AdGuard's group
+# heading, title, and when its rules last changed. null when the listing
+# could not be read.
+filters=null
+if [ -n "$cli" ]; then
+  listing=$(/usr/bin/timeout -k 2 -- 10 "$cli" filters list 2>/dev/null | /usr/bin/head -c 65536 \
+    | /usr/bin/sed 's/\x1b\[[0-9;]*m//g' | /usr/bin/tr -d '\t' \
+    | /usr/bin/awk '/\| +ID +\|/ { listed = 1; next }
+        !/\|/ { if ($0 ~ /[^ ]/) group = $0; next }
+        /^\[[x ]\] *\|/ && rows < 100 {
+          bar = index($0, "|"); rest = substr($0, bar + 1); bar = index(rest, "|")
+          id = substr(rest, 1, bar - 1) + 0; rest = substr(rest, bar + 1)
+          if (id <= 0) next
+          stamp = ""
+          if (match(rest, /[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} *$/)) {
+            stamp = substr(rest, RSTART, 19); rest = substr(rest, 1, RSTART - 1)
+          }
+          sub(/^ +/, "", rest); sub(/ +$/, "", rest)
+          # Anything else in the last column, such as "Filter is disabled".
+          gap = match(rest, /  +/); title = gap ? substr(rest, 1, gap - 1) : rest
+          rows++
+          printf "%d\t%d\t%s\t%s\t%s\n", id, ($0 ~ /^\[x\]/), substr(group, 1, 60), substr(title, 1, 120), stamp
+        }
+        END { if (listed) print "listed" }')
+  # Without the table heading the output was something else: leave it null.
+  if [ "${listing##*$'\n'}" = listed ]; then
+    filters=$(/usr/bin/jq -Rcn '[inputs | split("\t") | select(length == 5)
+        | {id: (.[0] | tonumber), on: (.[1] == "1"), group: .[2], title: .[3], updated: .[4]}]' <<<"$listing")
+    [ -n "$filters" ] || filters=null
+  fi
+fi
+# The local date, so the panel can tell "today" without its own clock drifting
+# from the one the log is written with.
+today_iso=$(/usr/bin/date +%Y-%m-%d)
+log_day=$(/usr/bin/date +%d.%m.%Y)
+
+# ---- Blocking statistics ----
+# adguard-cli has no statistics command, so the counts come from its access
+# log: every blocked request is one line naming the filter list that matched.
+# Only the count per filter list is taken, in total and for lines dated today;
+# hosts, apps and addresses in the log are never printed. Nothing is written: the shell remembers how far the
+# log was read (inode and byte offset) and passes that back in, so a normal
+# poll reads only the lines added since the last one. A first run, a rotated
+# log or `nostats` in place of the inode changes that: the first two re-read
+# every retained log, the last skips this section.
+stats=null
+log_dir="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli/logs"
+log="$log_dir/access.log"
+prev_inode="${2:-0}"
+prev_offset="${3:-0}"
+[[ "$prev_inode" =~ ^[0-9]{1,20}$ ]] || prev_inode=nostats
+[[ "$prev_offset" =~ ^[0-9]{1,15}$ ]] || prev_offset=0
+
+# Which filter lists are privacy or security lists, by ID. Everything else is
+# counted as an ad. The defaults cover AdGuard's own lists if the listing fails.
+filter_groups() {
+  printf 't 3\ns 208\n'
+  [ -n "$cli" ] || return 0
+  /usr/bin/timeout -k 2 -- 10 "$cli" filters list --all 2>/dev/null | /usr/bin/head -c 262144 \
+    | /usr/bin/sed 's/\x1b\[[0-9;]*m//g' \
+    | /usr/bin/awk '!/\|/ { group = $0; next }
+        { split($0, col, "|"); id = col[2] + 0; if (id <= 0) next
+          print (group ~ /^Privacy/ ? "t" : group ~ /^Security/ ? "s" : "a"), id }'
+}
+
+if [ "$prev_inode" != nostats ] && [ -r "$log" ] && read -r inode size < <(/usr/bin/stat -c '%i %s' -- "$log" 2>/dev/null) \
+   && [[ "$inode" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]]; then
+  reset=true
+  since=""
+  if [ "$inode" = "$prev_inode" ] && [ "$prev_offset" -le "$size" ]; then
+    reset=false
+  else
+    prev_offset=0
+  fi
+  # Rotated logs are access.log.1 (newest) upwards; read oldest first.
+  rotated=()
+  if [ "$reset" = true ]; then
+    while IFS= read -r n; do rotated+=("$log.$n"); done < <(
+      for f in "$log".*; do n="${f##*.}"; [[ "$n" =~ ^[0-9]{1,3}$ ]] && [ -r "$f" ] && echo "$n"; done | /usr/bin/sort -rn)
+    oldest="${rotated[0]:-$log}"
+    day=$(/usr/bin/head -c 10 -- "$oldest" 2>/dev/null)
+    [[ "$day" =~ ^([0-9]{2})\.([0-9]{2})\.([0-9]{4})$ ]] && since="${BASH_REMATCH[3]}-${BASH_REMATCH[2]}-${BASH_REMATCH[1]}"
+  fi
+  # A line still being written has no newline yet: leave it for the next poll.
+  counts=$(
+    { filter_groups; echo '--'
+      [ "${#rotated[@]}" -gt 0 ] && /usr/bin/cat -- "${rotated[@]}" 2>/dev/null
+      /usr/bin/tail -c "+$((prev_offset + 1))" -- "$log" 2>/dev/null | /usr/bin/head -c "$((size - prev_offset))"
+    } | /usr/bin/awk -v today="$log_day" '
+      !body { if ($0 == "--") body = 1; else kind[$2] = $1; next }
+      RT == "" { partial = length($0); next }
+      {
+        cut = index($0, " -- "); line = cut ? substr($0, 1, cut) : $0
+        if (!match(line, / BLOCKED [0-9]+ ID=[0-9]+/)) next
+        id = substr(line, RSTART, RLENGTH); sub(/.*ID=/, "", id); id += 0
+        k = (id in kind) ? kind[id] : "a"; n[k]++
+        if (substr($0, 1, 10) == today) d[k]++
+      }
+      END { printf "%d %d %d %d %d %d %d", n["a"], n["t"], n["s"], d["a"], d["t"], d["s"], partial }')
+  if [[ "$counts" =~ ^([0-9]+)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)\ ([0-9]+)$ ]] && [ "${BASH_REMATCH[7]}" -le "$size" ]; then
+    stats=$(/usr/bin/jq -cn --arg inode "$inode" --argjson offset "$((size - BASH_REMATCH[7]))" \
+      --argjson reset "$reset" --arg since "$since" \
+      --argjson ads "${BASH_REMATCH[1]}" --argjson trackers "${BASH_REMATCH[2]}" --argjson threats "${BASH_REMATCH[3]}" \
+      --argjson todayAds "${BASH_REMATCH[4]}" --argjson todayTrackers "${BASH_REMATCH[5]}" --argjson todayThreats "${BASH_REMATCH[6]}" \
+      '{inode:$inode, offset:$offset, reset:$reset, since:$since, ads:$ads, trackers:$trackers, threats:$threats,
+        todayAds:$todayAds, todayTrackers:$todayTrackers, todayThreats:$todayThreats}')
+    [ -n "$stats" ] || stats=null
+  fi
+fi
+
 /usr/bin/jq -cn \
   --arg unit "$unit" --arg active "$active" --arg enabled "$enabled" \
   --argjson unitFound "$unit_found" --argjson proxyRunning "$proxy_running" \
   --arg http "$http" --arg socks "$socks" --arg auto "$auto" --arg dns "$dns" \
+  --argjson stats "$stats" --arg cli "$cli" --arg version "$version" --arg update "$update" \
+  --arg day "$today_iso" --argjson filters "$filters" \
   '{unit:$unit, active:$active, enabled:$enabled, unitFound:$unitFound,
     proxyRunning:$proxyRunning, http:$http, socks:$socks,
-    autoFiltering:$auto, dnsFiltering:$dns}'
+    autoFiltering:$auto, dnsFiltering:$dns, cli:$cli,
+    version:$version, updateVersion:$update, day:$day,
+    filters:$filters, stats:$stats}'
