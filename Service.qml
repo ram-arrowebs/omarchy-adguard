@@ -264,8 +264,15 @@ Item {
   // Opens a terminal that stops the proxy, runs `adguard-cli update` and
   // starts the proxy again. A terminal because the update takes a while,
   // prints what it does, and AdGuard's installer may ask for a password.
+  // The helper holds a lock for all of that, so a second update, from here,
+  // from the bar on another screen or from the command line, cannot overlap
+  // the first; it says so in its terminal and leaves the proxy alone. A
+  // second press within a few seconds does not open a terminal at all.
+  property real _updateStarted: 0
   function update() {
     if (!updateAvailable) return false
+    if (Date.now() - _updateStarted < 5000) return false
+    _updateStarted = Date.now()
     quiet(900000)
     Quickshell.execDetached([terminalLauncher,
                              "/usr/bin/bash " + shellQuote(updateHelperPath) + " " + shellQuote(unit)])

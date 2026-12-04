@@ -7,6 +7,21 @@
 # stopped first and started again afterwards, whether the update succeeded,
 # failed or was interrupted.
 #
+# One update at a time. The whole of it, from stopping the proxy to starting
+# it again, runs under an exclusive lock on this script file (no lock file is
+# made). A second copy started meanwhile says so and leaves without touching
+# the proxy, so it can neither start the proxy under a running update nor
+# find it stopped by one.
+#
+# The update and the restart are reported separately, at the end and in the
+# exit status:
+#   0  the update went through and the proxy is as it was before
+#   1  the update failed or was interrupted; the proxy is as it was before
+#   3  the update went through, but the proxy could not be started again
+#   4  the update failed, and the proxy could not be started again
+#   5  another update is running; nothing was touched
+#   2  wrong arguments
+#
 # Usage: adguard-update [unit]
 set -uo pipefail
 LC_ALL=C
@@ -25,31 +40,86 @@ for candidate in /usr/local/bin/adguard-cli /usr/bin/adguard-cli; do
 done
 [ -n "$cli" ] || { echo 'adguard-cli is not installed' >&2; exit 1; }
 
-version() { "$cli" --version 2>/dev/null | /usr/bin/head -n 1; }
+# The lock is held on file descriptor 9 until this script ends; the commands
+# it runs are started without that descriptor (9<&-), so nothing they leave
+# behind can keep the lock.
+{ exec 9<"$0"; } 2>/dev/null || { echo 'Cannot open the update lock, so the update was not started.' >&2; exit 1; }
+/usr/bin/flock -n -E 75 9
+case $? in
+  0) ;;
+  75) echo 'Another AdGuard CLI update is already running. Nothing was changed from here.' >&2; exit 5 ;;
+  *) echo 'Cannot take the update lock, so the update was not started.' >&2; exit 1 ;;
+esac
+
+version() { "$cli" --version 9<&- 2>/dev/null | /usr/bin/head -n 1; }
+
+was_active=false
+# What became of the update: none (not reached), ok, failed, interrupted.
+update=none
+update_code=0
+
+# Started and still running two seconds later: a proxy that starts and dies at
+# once, as a broken update would make it, counts as not started.
+start_proxy() {
+  /usr/bin/systemctl --user start -- "$unit" 9<&- || return 1
+  /usr/bin/sleep 2 9<&-
+  /usr/bin/systemctl --user is-active --quiet -- "$unit" 9<&-
+}
+
+# Runs once, whenever and however the script ends: puts the proxy back, then
+# says what happened to the update and to the proxy, each on its own line.
+finish() {
+  trap - EXIT
+  # Nothing interrupts putting the proxy back.
+  trap '' HUP INT TERM
+  local proxy=untouched
+  if [ "$was_active" = true ]; then
+    echo
+    echo "Starting $unit…"
+    if start_proxy; then proxy=running; else proxy=down; fi
+  fi
+
+  echo
+  echo "Installed: $(version)"
+  case "$update" in
+    ok) echo 'Update: finished.' ;;
+    failed) echo "Update: FAILED (adguard-cli update exited with status $update_code)." >&2 ;;
+    interrupted) echo 'Update: interrupted before it finished.' >&2 ;;
+    none) echo 'Update: not started.' >&2 ;;
+  esac
+  case "$proxy" in
+    running) echo "Proxy: $unit is running again." ;;
+    untouched) echo "Proxy: $unit was not running before, so it was left stopped." ;;
+    down)
+      echo "Proxy: $unit COULD NOT BE STARTED AGAIN. Ads are not being blocked." >&2
+      echo "       Start it yourself: systemctl --user start $unit" >&2
+      ;;
+  esac
+
+  if [ "$proxy" = down ]; then
+    [ "$update" = ok ] && exit 3
+    exit 4
+  fi
+  [ "$update" = ok ] && exit 0
+  exit 1
+}
+trap finish EXIT
+# A signal ends the script through `finish`, so the proxy is put back.
+trap 'exit 1' HUP INT TERM
 
 echo "Installed: $(version)"
 
-was_active=false
-restore() {
-  [ "$was_active" = true ] || return 0
-  was_active=false
-  echo
-  echo "Starting $unit…"
-  /usr/bin/systemctl --user start -- "$unit" || echo "Could not start $unit" >&2
-}
-trap restore EXIT
-
-if /usr/bin/systemctl --user is-active --quiet -- "$unit"; then
+if /usr/bin/systemctl --user is-active --quiet -- "$unit" 9<&-; then
   echo "Stopping $unit (AdGuard does not update while the proxy runs)…"
-  /usr/bin/systemctl --user stop -- "$unit" || { echo "Could not stop $unit" >&2; exit 1; }
+  # Set before the stop: if the stop fails or is interrupted half way, the
+  # proxy is still started again.
   was_active=true
+  /usr/bin/systemctl --user stop -- "$unit" 9<&- || { echo "Could not stop $unit" >&2; exit 1; }
 fi
 
 echo
-"$cli" update --verbose
-code=$?
-
-restore
-echo
-echo "Installed: $(version)"
-exit "$code"
+update=interrupted
+"$cli" update --verbose 9<&-
+update_code=$?
+if [ "$update_code" = 0 ]; then update=ok; else update=failed; fi
+exit 0

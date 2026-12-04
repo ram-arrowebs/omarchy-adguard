@@ -21,7 +21,9 @@ filter list on or off and fetches newer ones.
 - **Update** appears beside the installed version when AdGuard announces a
   newer AdGuard CLI. It opens an Omarchy terminal that stops the proxy (AdGuard
   does not update while it runs), runs `adguard-cli update --verbose`, and
-  starts the proxy again, also if the update fails or you press Ctrl-C.
+  starts the proxy again, also if the update fails or you press Ctrl-C. Only
+  one update runs at a time, and the terminal ends with two lines: what became
+  of the update, and whether the proxy is running again.
 - **Start at boot** enables or disables the unit. Turning it off leaves the
   proxy running for this session; it simply does not start next time.
 - **Blocked counts** — ads, trackers and threats blocked today, and since
@@ -182,7 +184,15 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   `bin/adguard-update`, which runs `systemctl --user stop`, `adguard-cli update
   --verbose` and `systemctl --user start` in that terminal. The download and
   installation are AdGuard's own updater; if it asks for a password, it asks
-  you, in the terminal.
+  you, in the terminal. All of it, from stopping the proxy to starting it
+  again, runs under an exclusive lock on the helper script itself (no lock
+  file is made), so a second update started meanwhile leaves at once without
+  touching the proxy. The helper reports the update and the restart
+  separately: exit status 0 means both went well, 1 that the update failed and
+  the proxy is back, 3 that the update went through but the proxy could not be
+  started again, 4 that both failed, 5 that another update was running. A
+  proxy that starts and stops again within two seconds counts as not started,
+  and the terminal then says how to start it yourself.
 - **Inputs it trusts**: the `unit` setting is accepted only when it is a plain
   unit name ending in `.service`; otherwise the default is used. Every value
   read back from systemd or AdGuard is matched against a short allowlist or an
