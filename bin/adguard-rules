@@ -1,14 +1,24 @@
 #!/usr/bin/bash
-# Adds or removes one allow rule in AdGuard's user rules file, then restarts
-# the proxy unit if it is running, because AdGuard only reads that file when
-# it starts.
+# Allows a domain in AdGuard's user rules file or takes that allowance back,
+# then restarts the proxy unit if it is running, because AdGuard only reads
+# that file when it starts.
 #
 # The only file written is user.txt in AdGuard's data directory
-# (~/.local/share/adguard-cli). Every other line in it is kept byte for byte.
+# (~/.local/share/adguard-cli). It is edited in place, never replaced, so its
+# owner, group, mode, ACL, extended attributes and hard links stay as they
+# were, and no existing byte moves.
 #
-# The file is edited in place, never replaced by a new one, so its owner,
-# group, mode, ACL, extended attributes and hard links stay exactly as they
-# were and nobody gains access they did not have.
+# Every change is one of two writes, and neither can leave broken rules if
+# this script is stopped at any point, a deadline's KILL included:
+#   - One byte. A rule is switched on or off by changing its first character:
+#     `@@||example.com^$important` is the rule, `!@||example.com^$important`
+#     is the same line as a comment, which AdGuard ignores.
+#   - One appended line, written as a comment. A new rule is appended switched
+#     off and then switched on by the one-byte write, so a line that was only
+#     partly written is a comment, never a shorter, broader rule.
+# Remove therefore comments the rule out and Allow brings it back; nothing is
+# truncated or rewritten. Stopped half way, the file holds whole rules only
+# and running the same command again finishes the job.
 #
 # How the write stays on that one file, even if something replaces a path
 # while this runs:
@@ -21,12 +31,13 @@
 #     handle refers to is checked after the open. All reading and writing then
 #     goes through /proc/<pid>/fd/3, which the kernel resolves to the opened
 #     file itself, not to a name, so it cannot be redirected.
-#   - Allow appends one line. Remove writes the file again without the rule,
-#     compares the result, and puts the previous content back if that fails.
 #   - A file that does not exist yet is created with O_EXCL, which neither
 #     follows a link nor overwrites anything, with the mode the umask gives.
-#   - Success is reported only after checking that user.txt, reached through
-#     AdGuard's own path, is still the file that was written.
+#
+# Success means two things: user.txt, reached through AdGuard's own path, is
+# the file that was checked or written, and a running proxy was restarted
+# after that. The restart happens even when the file already was as asked, so
+# repeating a command whose restart failed brings the running proxy in line.
 #
 # Usage: adguard-rules allow|remove <domain> [unit]
 set -uo pipefail
@@ -63,21 +74,11 @@ name=user.txt
 cd -P -- "$data" 2>/dev/null || fail 'AdGuard data directory not found'
 base=$PWD
 
-# The three ways this domain can already be allowed (see adguard-blocked).
-plain="@@||$host^"
-ours="@@||$host^\$important"
-tray="@@||$host^\$important,document"
-
-# Working copies for Remove live in a private directory outside the data
-# directory; they are deleted on exit unless they are the only good copy left.
-work=""
-keep=false
-cleanup() {
-  [ -n "$work" ] && [ "$keep" = false ] || return 0
-  /usr/bin/rm -f -- "$work/old" "$work/new"
-  /usr/bin/rmdir -- "$work" 2>/dev/null
-}
-trap cleanup EXIT
+# The three ways this domain can be allowed (see adguard-blocked): the plain
+# rule, this plugin's, and adguard-tray's. Each starts with `@`; with `!` in
+# that place the same line is a comment.
+forms=("@@||$host^" "@@||$host^\$important" "@@||$host^\$important,document")
+ours="${forms[1]}"
 
 handle="/proc/$$/fd/3"
 
@@ -103,24 +104,44 @@ still_ours() {
   [ ! -L "$name" ] && [ "$name" -ef "$handle" ] && [ ! -L "$data/$name" ] && [ "$data/$name" -ef "$handle" ]
 }
 
+# The last step of every successful run, whether or not the file had to
+# change. try-restart leaves a stopped proxy stopped; it reads the rules when
+# it is started.
+restart_proxy() {
+  /usr/bin/systemctl --user try-restart -- "$unit" \
+    || fail "the rules file is as asked, but $unit did not restart, so the running proxy may still use the old rules; run this again or restart AdGuard"
+}
+
 finish() {
-  still_ours || fail 'the user rules file was replaced while it was being written; the rule may not be in effect'
+  still_ours || fail 'the user rules file was replaced while it was being edited; the change may not be in effect'
   exec 3<&-
-  # try-restart leaves a stopped proxy stopped; it reads the rules when started.
-  /usr/bin/systemctl --user try-restart -- "$unit" || fail "rule saved, but $unit did not restart"
+  restart_proxy
   exit 0
 }
 
-# No rules file yet: nothing to remove, or create it with the one rule.
+# $2 bytes of the opened file starting at byte offset $1.
+bytes_at() { /usr/bin/tail -c "+$(($1 + 1))" -- "$handle" 2>/dev/null | /usr/bin/head -c "$2"; }
+
+# Switches the rule line at byte offset $1 on (`@`) or off (`!`) by writing
+# its first byte. $2 is the line as it must be now, $3 the new first byte.
+# The line is read back before and after, so a file that changed underneath
+# is noticed instead of written to.
+switch_line() {
+  local at=$1 now=$2 first=$3
+  [ "$(bytes_at "$at" "${#now}")" = "$now" ] || fail 'the user rules file changed while it was being edited; try again'
+  printf '%s' "$first" | /usr/bin/dd of="$handle" bs=1 seek="$at" conv=notrunc status=none 2>/dev/null \
+    || fail 'could not write the user rules'
+  [ "$(bytes_at "$at" "${#now}")" = "$first${now:1}" ] || fail 'could not write the user rules'
+}
+
+# No rules file yet: nothing is allowed, so Remove has only the restart left.
+# Allow creates the file empty and carries on below like any other Allow.
 if [ ! -e "$name" ] && [ ! -L "$name" ]; then
-  [ "$action" = allow ] || exit 0
+  if [ "$action" = remove ]; then restart_proxy; exit 0; fi
   # conv=excl is O_CREAT|O_EXCL: it fails if anything, a link included, has
   # taken the name, and the new file gets the usual mode from the umask.
-  printf '%s\n' "$ours" | /usr/bin/dd of="$name" conv=excl status=none 2>/dev/null \
+  /usr/bin/dd of="$name" conv=excl status=none count=0 2>/dev/null \
     || fail 'could not create the user rules file; try again'
-  open_rules
-  [ "$(/usr/bin/head -c 4096 <&3)" = "$ours" ] || fail 'could not write the user rules'
-  finish
 fi
 
 open_rules
@@ -138,70 +159,62 @@ size=$(/usr/bin/stat -L -c %s -- "$handle" 2>/dev/null)
 { : >> "$handle"; } 2>/dev/null || fail 'the user rules file is not writable'
 before=$(identity "$handle")
 
-unchanged() { still_ours && [ "$(identity "$handle")" = "$before" ]; }
+# Read the file once through the handle. For every line that is one of the
+# three forms, switched on or off, print where it starts and which it is:
+#   on|off <byte offset> <form index>
+# and at the end the bytes read and whether the last line lacks a newline.
+scan=$(/usr/bin/head -c $((MAX_RULES_BYTES + 1)) <&3 | /usr/bin/awk -v a="${forms[0]}" -v b="${forms[1]}" -v c="${forms[2]}" '
+  BEGIN { form[a] = 0; form[b] = 1; form[c] = 2 }
+  {
+    line = $0; sub(/\r$/, "", line)
+    if (line in form) print "on", bytes + 0, form[line]
+    else if (substr(line, 1, 1) == "!" && ("@" substr(line, 2)) in form) print "off", bytes + 0, form["@" substr(line, 2)]
+    bytes += length($0) + length(RT)
+    open_end = (RT == "")
+  }
+  END { print "end", bytes + 0, open_end + 0 }') || fail 'could not read the user rules'
 
-if [ "$action" = allow ]; then
-  # Read once through the handle: is the domain allowed already (status 3),
-  # and does the file end without a newline (status 5)?
-  /usr/bin/head -c $((MAX_RULES_BYTES + 1)) <&3 | /usr/bin/awk -v a="$plain" -v b="$ours" -v c="$tray" -v max="$MAX_RULES_BYTES" '
-    {
-      bytes += length($0) + length(RT)
-      line = $0; sub(/\r$/, "", line)
-      if (line == a || line == b || line == c) found = 1
-      open_end = (RT == "")
-    }
-    END { if (bytes > max) exit 4; if (found) exit 3; exit open_end ? 5 : 0 }'
-  status=("${PIPESTATUS[@]}")
-  [ "${status[0]}" = 0 ] || fail 'could not read the user rules'
-  case "${status[1]}" in
-    0) lead="" ;;
-    5) lead=$'\n' ;;
-    3) exit 0 ;;
-    4) fail 'the user rules file is too large to edit from here' ;;
+on_at=(); on_form=(); off_at=(); off_form=(); total=""; open_end=0
+while read -r kind at which; do
+  [[ "$at" =~ ^[0-9]+$ && "$which" =~ ^[0-9]$ ]] || fail 'could not read the user rules'
+  case "$kind" in
+    on) on_at+=("$at"); on_form+=("$which") ;;
+    off) off_at+=("$at"); off_form+=("$which") ;;
+    end) total=$at; open_end=$which ;;
     *) fail 'could not read the user rules' ;;
   esac
-  unchanged || fail 'the user rules file changed while it was being edited; try again'
-  # One appended line; nothing already in the file is rewritten.
-  { printf '%s%s\n' "$lead" "$ours" >> "$handle"; } 2>/dev/null || fail 'could not write the user rules'
-  [ "$(/usr/bin/tail -c $((${#ours} + 1)) -- "$handle" | /usr/bin/head -c 4096)" = "$ours" ] || fail 'could not write the user rules'
+done <<< "$scan"
+[ -n "$total" ] || fail 'could not read the user rules'
+[ "$total" -le "$MAX_RULES_BYTES" ] || fail 'the user rules file is too large to edit from here'
+# The scan has to describe the file as it is now.
+still_ours && [ "$(identity "$handle")" = "$before" ] && [ "$total" = "$size" ] \
+  || fail 'the user rules file changed while it was being edited; try again'
+
+if [ "$action" = remove ]; then
+  # Switch off every line that allows the domain. Each is its own one-byte
+  # write; stopped between two, the domain is still allowed and a second run
+  # finishes.
+  for i in "${!on_at[@]}"; do
+    switch_line "${on_at[i]}" "${forms[${on_form[i]}]}" '!'
+  done
   finish
 fi
 
-# Remove: the file as it is goes to `old`, the file without the rule to `new`.
-run="${XDG_RUNTIME_DIR:-}"
-[[ "$run" == /* ]] && [ -d "$run" ] && [ -w "$run" ] || run=/tmp
-work=$(/usr/bin/mktemp -d -- "$run/adguard-rules.XXXXXX") || fail 'cannot make a working copy of the user rules'
-old="$work/old"
-new="$work/new"
+# Allow. Already switched on: nothing to write.
+[ "${#on_at[@]}" = 0 ] || finish
 
-/usr/bin/head -c $((MAX_RULES_BYTES + 1)) <&3 > "$old" || fail 'could not read the user rules'
-[ "$(/usr/bin/stat -c %s -- "$old")" -le "$MAX_RULES_BYTES" ] || fail 'the user rules file is too large to edit from here'
-
-# RT is the line ending as it was read, so every kept line, and a missing
-# final newline, come out unchanged. Status 3: the rule was not there.
-/usr/bin/awk -v a="$plain" -v b="$ours" -v c="$tray" '
-  BEGIN { ORS = "" }
-  { line = $0; sub(/\r$/, "", line) }
-  line == a || line == b || line == c { found = 1; next }
-  { print $0 RT }
-  END { if (!found) exit 3 }' "$old" > "$new"
-case $? in
-  0) ;;
-  3) exit 0 ;;
-  *) fail 'could not prepare the user rules' ;;
-esac
-
-unchanged && /usr/bin/cmp -s -- "$old" "$handle" || fail 'the user rules file changed while it was being edited; try again'
-
-# The write itself is not interrupted by a deadline or a closed terminal.
-trap '' HUP INT TERM
-if ! { /usr/bin/cat -- "$new" > "$handle" && /usr/bin/cmp -s -- "$new" "$handle"; } 2>/dev/null; then
-  if /usr/bin/cmp -s -- "$old" "$handle" \
-     || { /usr/bin/cat -- "$old" > "$handle" && /usr/bin/cmp -s -- "$old" "$handle"; } 2>/dev/null; then
-    fail 'could not write the user rules; the file is as it was'
-  fi
-  keep=true
-  fail "could not write the user rules; the file as it was is saved in $old"
+# A line for this domain that is switched off, from an earlier Remove or an
+# Allow that was stopped half way: switch it back on.
+if [ "${#off_at[@]}" -gt 0 ]; then
+  rule="${forms[${off_form[0]}]}"
+  switch_line "${off_at[0]}" "!${rule:1}" '@'
+  finish
 fi
-trap - HUP INT TERM
+
+# Otherwise append the rule switched off, after a newline if the last line has
+# none, then switch it on.
+lead=""
+[ "$open_end" = 0 ] || lead=$'\n'
+{ printf '%s!%s\n' "$lead" "${ours:1}" >> "$handle"; } 2>/dev/null || fail 'could not write the user rules'
+switch_line "$((total + ${#lead}))" "!${ours:1}" '@'
 finish

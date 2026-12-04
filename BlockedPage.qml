@@ -4,7 +4,7 @@ import qs.Ui
 
 // The Blocked tab: the hosts AdGuard blocked most often in the last ten
 // minutes or today, each with a button that allows it, and the hosts already
-// allowed, each with a button that takes the rule out again.
+// allowed, each with a button that switches the rule off again.
 Column {
   id: root
 
@@ -175,7 +175,7 @@ Column {
   Text {
     textFormat: Text.PlainText
     width: parent.width
-    text: "Allowing or removing a domain adds or deletes one rule in AdGuard's user rules and restarts the proxy."
+    text: "Allowing a domain adds one rule to AdGuard's user rules; removing it turns that rule into a comment. Both restart the proxy."
     color: root.widget.dim
     font.family: root.widget.fontFamily
     font.pixelSize: Style.font.caption

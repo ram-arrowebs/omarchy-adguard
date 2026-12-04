@@ -36,7 +36,9 @@ filter list on or off and fetches newer ones.
   **Allow** adds `@@||domain^$important` to AdGuard's user rules
   (`~/.local/share/adguard-cli/user.txt`) and restarts the proxy, because
   AdGuard only reads that file when it starts. Allowed domains are listed
-  below with **Remove**. Rules written by
+  below with **Remove**, which switches the rule off by turning it into a
+  comment (`!@||domain^$important`) and restarts the proxy; allowing the
+  domain again switches the same line back on. Rules written by
   [adguard-tray](https://github.com/RiDDiX/adguard-tray) are listed too.
 - **Filters tab** — a switch for every installed filter list
   (`adguard-cli filters enable | disable <id>`, applied by the running proxy
@@ -139,7 +141,7 @@ omarchy-shell ram.adguard update         # open the update terminal, if there is
 omarchy-shell ram.adguard refresh
 omarchy-shell ram.adguard status         # "Blocking ads", "Proxy stopped", ...
 omarchy-shell ram.adguard showPage blocked      # open on a tab: overview, blocked, filters
-omarchy-shell ram.adguard allow example.com     # allow a domain; unallow takes it out again
+omarchy-shell ram.adguard allow example.com     # allow a domain; unallow switches the rule off again
 omarchy-shell ram.adguard disableFilter 233     # switch a filter list off; enableFilter for on
 omarchy-shell ram.adguard checkUpdates   # have AdGuard fetch newer filter lists
 omarchy-shell ram.adguard filters        # {"enabled":12,"newest":"…","lists":[{"id":2,"on":true,"title":"…"},…]}
@@ -186,14 +188,18 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   file's owner, group, mode, ACL, extended attributes and hard links stay as
   they were. It works from inside AdGuard's data directory, refuses a
   `user.txt` that is a symbolic link, opens the file once, and reads and
-  writes only through that open handle. Allow appends one line. Remove writes
-  the file again without the rule, compares the result, and puts the previous
-  content back if the write fails; its working copies live in
-  `$XDG_RUNTIME_DIR`, not beside the rules. A `user.txt` that does not exist
-  yet is created with `O_EXCL` and the mode your umask gives. Success is
-  reported only after checking that `user.txt` is still the file that was
-  written. If the file changes while it is being edited, nothing is written
-  and you are asked to try again.
+  writes only through that open handle. Nothing in the file is truncated,
+  moved or rewritten: a rule is switched on or off by writing its first
+  character (`@` or `!`), and a new rule is appended as a comment and then
+  switched on. Stopped at any point, even by a deadline, the file holds whole
+  rules only, and running the same command again finishes the job. A
+  `user.txt` that does not exist yet is created with `O_EXCL` and the mode
+  your umask gives. Success means that `user.txt` is still the file that was
+  checked or written and that a running proxy was restarted after that; the
+  restart happens even when the file already was as asked, so repeating a
+  command whose restart failed brings the running proxy in line. If the file
+  changes while it is being edited, it is left alone and you are asked to try
+  again.
 - **Updating AdGuard CLI**: only when you press Update. The shell starts
   `/usr/bin/omarchy-launch-floating-terminal-with-presentation` with
   `bin/adguard-update`, which runs `systemctl --user stop`, `adguard-cli update
