@@ -6,7 +6,7 @@
 Omarchy bar. A shield icon shows whether the ad-blocking proxy is running;
 click it for a panel with three tabs: **Overview** starts or stops the service,
 counts what was blocked today and switches DNS filtering; **Blocked** lists the
-most blocked domains and allows one with a click; **Filters** switches each
+most blocked domains; **Filters** switches each
 filter list on or off and fetches newer ones.
 
 - **Icon** — a checked shield while blocking, a dimmed struck-through
@@ -33,13 +33,9 @@ filter list on or off and fetches newer ones.
   the retained logs (ten rotations of 10 MB), not all time.
 - **Blocked tab** — the eight domains AdGuard blocked most often in the last
   ten minutes or today, which is where to look when a site stops working.
-  **Allow** adds `@@||domain^$important` to AdGuard's user rules
-  (`~/.local/share/adguard-cli/user.txt`) and restarts the proxy, because
-  AdGuard only reads that file when it starts. Allowed domains are listed
-  below with **Remove**, which switches the rule off by turning it into a
-  comment (`!@||domain^$important`) and restarts the proxy; allowing the
-  domain again switches the same line back on. Rules written by
-  [adguard-tray](https://github.com/RiDDiX/adguard-tray) are listed too.
+  The list is read-only. To let a domain through, add `@@||domain^` on a line
+  of its own to AdGuard's user rules (`~/.local/share/adguard-cli/user.txt`)
+  and restart the proxy, because AdGuard only reads that file when it starts.
 - **Filters tab** — a switch for every installed filter list
   (`adguard-cli filters enable | disable <id>`, applied by the running proxy
   in about five seconds), how many are on and when the newest last changed.
@@ -141,7 +137,6 @@ omarchy-shell ram.adguard update         # open the update terminal, if there is
 omarchy-shell ram.adguard refresh
 omarchy-shell ram.adguard status         # "Blocking ads", "Proxy stopped", ...
 omarchy-shell ram.adguard showPage blocked      # open on a tab: overview, blocked, filters
-omarchy-shell ram.adguard allow example.com     # allow a domain; unallow switches the rule off again
 omarchy-shell ram.adguard disableFilter 233     # switch a filter list off; enableFilter for on
 omarchy-shell ram.adguard checkUpdates   # have AdGuard fetch newer filter lists
 omarchy-shell ram.adguard filters        # {"enabled":12,"newest":"…","lists":[{"id":2,"on":true,"title":"…"},…]}
@@ -175,31 +170,13 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   since Check downloads data) or when the shell signals it. Timers in the
   shell are a second, later bound.
 - **Blocked tab**: while it is showing, `bin/adguard-blocked` reads today's
-  access log lines and AdGuard's user rules and prints the eight most blocked
-  host names and the allowed ones. The scan is bounded: each log is opened
+  access log lines and prints the eight most blocked host names. The scan is
+  bounded: each log is opened
   once, measured through that open handle, and exactly that many bytes are
   read from the same handle, so a log that grows or is replaced meanwhile adds
   nothing; at most 32 MiB in all, newest files first, at most 4096 distinct
   hosts counted, the eight picked in one pass without sorting, and the whole
-  script under its own 10 s `timeout`. Allow and Remove run
-  `bin/adguard-rules`, which accepts only a plain host name, keeps every other
-  line byte for byte, and runs `systemctl --user try-restart -- <unit>`. It
-  edits `user.txt` in place and never replaces it with a new file, so the
-  file's owner, group, mode, ACL, extended attributes and hard links stay as
-  they were. It works from inside AdGuard's data directory, refuses a
-  `user.txt` that is a symbolic link, opens the file once, and reads and
-  writes only through that open handle. Nothing in the file is truncated,
-  moved or rewritten: a rule is switched on or off by writing its first
-  character (`@` or `!`), and a new rule is appended as a comment and then
-  switched on. Stopped at any point, even by a deadline, the file holds whole
-  rules only, and running the same command again finishes the job. A
-  `user.txt` that does not exist yet is created with `O_EXCL` and the mode
-  your umask gives. Success means that `user.txt` is still the file that was
-  checked or written and that a running proxy was restarted after that; the
-  restart happens even when the file already was as asked, so repeating a
-  command whose restart failed brings the running proxy in line. If the file
-  changes while it is being edited, it is left alone and you are asked to try
-  again.
+  script under its own 10 s `timeout`.
 - **Updating AdGuard CLI**: only when you press Update. The shell starts
   `/usr/bin/omarchy-launch-floating-terminal-with-presentation` with
   `bin/adguard-update`, which runs `systemctl --user stop`, `adguard-cli update
@@ -213,10 +190,9 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   plain text.
 - **Privileges**: none beyond your own user. No sudo or pkexec is required;
   `systemctl` is only ever called with `--user`.
-- **Files**: the only file it writes is AdGuard's user rules,
-  `~/.local/share/adguard-cli/user.txt`, and only when you press Allow or
-  Remove. The DNS filtering and filter list switches have AdGuard CLI change
-  its own config, `~/.local/share/adguard-cli/proxy.yaml`. It reads
+- **Files**: the plugin writes no files. The DNS filtering and filter list
+  switches have AdGuard CLI change its own config,
+  `~/.local/share/adguard-cli/proxy.yaml`. It reads
   `~/.local/share/adguard-cli/logs/access.log*` to count blocked requests,
   unless `showStats` is off. That log lists the hosts your apps contact; only
   the counts leave that helper, the Blocked tab shows the most blocked host

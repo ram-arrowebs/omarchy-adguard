@@ -73,16 +73,14 @@ Item {
   property bool _filterPendingDone: false
 
   // What the Blocked tab shows: the most blocked hosts in `blockedWindow`
-  // ("recent" is the last ten minutes) and the hosts the user rules allow.
+  // ("recent" is the last ten minutes).
   // Only read while `blockedWanted`, which the panel sets for that tab.
   property bool blockedWanted: false
   property string blockedWindow: "recent"
   property var blockedDomains: []            // [{host, count}]
-  property var allowedDomains: []            // [host]
   property bool blockedLoaded: false
   property string _blockedBuffer: ""
   readonly property string blockedHelperPath: Qt.resolvedUrl("bin/adguard-blocked").toString().replace(/^file:\/\//, "")
-  readonly property string rulesHelperPath: Qt.resolvedUrl("bin/adguard-rules").toString().replace(/^file:\/\//, "")
   onBlockedWantedChanged: if (blockedWanted) refreshBlocked()
   onBlockedWindowChanged: { blockedLoaded = false; blockedDomains = []; refreshBlocked() }
 
@@ -252,23 +250,6 @@ Item {
     return s.length <= 253 && /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/.test(s) ? s : ""
   }
 
-  // The rules helper writes one allow rule to AdGuard's user rules, or takes
-  // it out, and restarts the proxy, which only reads that file at start.
-  function allow(host) {
-    var name = hostName(host)
-    if (name === "") return false
-    if (!run(["/usr/bin/bash", rulesHelperPath, "allow", name, unit], "Allowing " + name + "…")) return false
-    quiet(15000)
-    return true
-  }
-  function unallow(host) {
-    var name = hostName(host)
-    if (name === "") return false
-    if (!run(["/usr/bin/bash", rulesHelperPath, "remove", name, unit], "Removing " + name + "…")) return false
-    quiet(15000)
-    return true
-  }
-
   // `adguard-cli check-update` downloads newer filter lists, userscripts and
   // safe-browsing data, and looks for a newer AdGuard CLI; a newer CLI is only
   // reported, never installed, by this.
@@ -410,21 +391,16 @@ Item {
   function applyBlocked(text) {
     var data
     try { data = JSON.parse(text) } catch (e) { return }
-    if (!data || typeof data !== "object" || !Array.isArray(data.domains) || !Array.isArray(data.allowed)) return
+    if (!data || typeof data !== "object" || !Array.isArray(data.domains)) return
     if (data.window !== blockedWindow) return
-    var domains = [], allowed = []
+    var domains = []
     for (var i = 0; i < data.domains.length && domains.length < 8; i++) {
       var row = data.domains[i]
       var host = row && typeof row === "object" ? hostName(row.host) : ""
       var n = row && typeof row === "object" ? count(row.count) : -1
       if (host !== "" && n > 0) domains.push({host: host, count: n})
     }
-    for (var j = 0; j < data.allowed.length && allowed.length < 50; j++) {
-      var name = hostName(data.allowed[j])
-      if (name !== "") allowed.push(name)
-    }
     if (JSON.stringify(domains) !== JSON.stringify(blockedDomains)) blockedDomains = domains
-    if (JSON.stringify(allowed) !== JSON.stringify(allowedDomains)) allowedDomains = allowed
     blockedLoaded = true
   }
 

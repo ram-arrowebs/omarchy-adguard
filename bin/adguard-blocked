@@ -1,9 +1,9 @@
 #!/usr/bin/bash
 # Prints one JSON object: the domains AdGuard blocked most often in the last
-# ten minutes or today, and the domains the user rules allow.
+# ten minutes or today.
 # Called by Service.qml only while the panel's Blocked tab is showing.
 #
-# Reads AdGuard's access log and its user rules file; writes nothing. Of each
+# Reads AdGuard's access log and nothing else; writes nothing. Of each
 # blocked log line only the host is taken, never the path, the app or the
 # address, and only the eight most blocked hosts are printed.
 #
@@ -22,7 +22,6 @@ LC_ALL=C
 export LC_ALL
 
 TOP=8
-MAX_ALLOWED=50
 MAX_BYTES=$((32 * 1024 * 1024))
 MAX_HOSTS=4096
 SCAN_SECONDS=10
@@ -120,20 +119,4 @@ if [ "${#handles[@]}" -gt 0 ]; then
   [ -n "$domains" ] || domains='[]'
 fi
 
-# Allow rules this plugin (`$important`) or adguard-tray (`$important,document`)
-# wrote, or the plain form. As in adguard-rules: from inside the data
-# directory, a regular file and never a symbolic link, opened once, checked
-# after the open, and read from that handle.
-allowed='[]'
-if cd -P -- "$data" 2>/dev/null && [ ! -L user.txt ] && [ -f user.txt ] && { exec {rules}<user.txt; } 2>/dev/null; then
-  kind=$(/usr/bin/stat -L -c %f -- "/proc/$$/fd/$rules" 2>/dev/null)
-  if [[ "$kind" =~ ^8[0-9a-f]{3}$ ]] && [ "$(/usr/bin/readlink -- "/proc/$$/fd/$rules")" = "$PWD/user.txt" ]; then
-    allowed=$(/usr/bin/head -c 262144 <&"$rules" | /usr/bin/tr -d '\r' \
-      | /usr/bin/sed -nE 's/^@@\|\|([a-z0-9]([a-z0-9.-]*[a-z0-9])?)\^(\$important(,document)?)?$/\1/p' \
-      | /usr/bin/awk '!seen[$0]++' | /usr/bin/head -n "$MAX_ALLOWED" | /usr/bin/jq -Rcn '[inputs]')
-    [ -n "$allowed" ] || allowed='[]'
-  fi
-fi
-
-/usr/bin/jq -cn --arg window "$window" --argjson domains "$domains" --argjson allowed "$allowed" \
-  '{window:$window, domains:$domains, allowed:$allowed}'
+/usr/bin/jq -cn --arg window "$window" --argjson domains "$domains" '{window:$window, domains:$domains}'

@@ -34,8 +34,6 @@ Panel {
     var stops = ["run"], i
     if (page === "blocked") {
       stops.push("window")
-      for (i = 0; i < adguard.blockedDomains.length; i++) stops.push("allow:" + adguard.blockedDomains[i].host)
-      for (i = 0; i < adguard.allowedDomains.length; i++) stops.push("unallow:" + adguard.allowedDomains[i])
     } else if (page === "filters") {
       stops.push("check")
       for (i = 0; i < adguard.filters.length; i++) stops.push("filter:" + adguard.filters[i].id)
@@ -60,8 +58,6 @@ Panel {
     if (kind === "update") widget.startUpdate()
     else if (kind === "check") adguard.checkUpdates()
     else if (kind === "window") adguard.blockedWindow = adguard.blockedWindow === "recent" ? "today" : "recent"
-    else if (kind === "allow") adguard.allow(what)
-    else if (kind === "unallow") adguard.unallow(what)
     else if (kind === "filter") adguard.toggleFilter(Number(what))
     else if (kind === "refresh") adguard.refresh()
     else if (!adguard.unitFound) return
@@ -169,8 +165,6 @@ Panel {
     }
     function enableFilter(id: int): string { return adguard.setFilter(id, true) ? "ok" : "unavailable" }
     function disableFilter(id: int): string { return adguard.setFilter(id, false) ? "ok" : "unavailable" }
-    function allow(host: string): string { return adguard.allow(host) ? "ok" : "unavailable" }
-    function unallow(host: string): string { return adguard.unallow(host) ? "ok" : "unavailable" }
     function showPage(name: string): string {
       if (widget.pages.indexOf(name) < 0) return "unknown page"
       widget.page = name
