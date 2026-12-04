@@ -3,17 +3,30 @@
 # the proxy unit if it is running, because AdGuard only reads that file when
 # it starts.
 #
-# The only file written is ~/.local/share/adguard-cli/user.txt, through a
-# temporary file beside it and a rename, so a failed write cannot truncate it.
-# Every other line in the file is kept as it is. If user.txt is a symbolic
-# link, it is followed only when it ends at a regular file inside AdGuard's
-# data directory; a link that leads anywhere else is refused, so this can
-# never rewrite an unrelated file.
+# The only file written is user.txt in AdGuard's data directory
+# (~/.local/share/adguard-cli). Every other line in it is kept as it is.
+#
+# How the write stays on that one file, even if something replaces a path
+# while this runs:
+#   - The script changes into the data directory first and uses only names
+#     relative to it. The shell then holds that directory open, so swapping a
+#     path component afterwards cannot move the work elsewhere.
+#   - user.txt must be a regular file. A symbolic link is refused, wherever it
+#     points.
+#   - The file is opened once. What that handle refers to is checked after the
+#     open, and the content is read from the handle, never from the path again.
+#   - The new content goes to a new temporary file in the same directory and is
+#     published with `mv -T`: a plain rename(2) that replaces the directory
+#     entry itself, never follows a link, and fails on a directory.
+#   - Success is reported only after checking that user.txt, reached through
+#     AdGuard's own path, is the file just written.
 #
 # Usage: adguard-rules allow|remove <domain> [unit]
 set -uo pipefail
 LC_ALL=C
 export LC_ALL
+
+MAX_RULES_BYTES=$((1024 * 1024))
 
 action="${1:-}"
 host="${2:-}"
@@ -32,67 +45,94 @@ valid=true
 [[ "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || valid=false
 [ "$valid" = true ] || { echo 'not a valid domain' >&2; exit 2; }
 
-data="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli"
-# Both ends are resolved, so the comparison below is between real paths.
-base=$(/usr/bin/realpath -e -- "$data" 2>/dev/null) && [ -d "$base" ] \
-  || { echo 'AdGuard data directory not found' >&2; exit 1; }
-target=$(/usr/bin/realpath -m -- "$base/user.txt") || { echo 'cannot resolve the user rules file' >&2; exit 1; }
-case "$target" in
-  "$base"/*) ;;
-  *) echo 'the user rules file links outside the AdGuard data directory; edit it by hand' >&2; exit 1 ;;
-esac
-dir=$(/usr/bin/dirname -- "$target")
-[ -d "$dir" ] || { echo 'AdGuard data directory not found' >&2; exit 1; }
-[ ! -e "$target" ] || [ -f "$target" ] || { echo 'the user rules file is not a regular file' >&2; exit 1; }
+fail() { echo "$1" >&2; exit 1; }
+
+# A relative XDG_DATA_HOME is invalid and ignored, as the XDG spec says.
+share="${XDG_DATA_HOME:-}"
+[[ "$share" == /* ]] || share="$HOME/.local/share"
+data="$share/adguard-cli"
+name=user.txt
+# -P: the directory itself, with every link in its path resolved, once.
+cd -P -- "$data" 2>/dev/null || fail 'AdGuard data directory not found'
+base=$PWD
+
+tmp=""
+trap '[ -z "$tmp" ] || /usr/bin/rm -f -- "$tmp"' EXIT
+
+# Device, inode, size and modification time of what a path or handle refers to.
+identity() { /usr/bin/stat -L -c '%d:%i:%s:%y' -- "$1" 2>/dev/null; }
+
+# Open the rules file once, as file descriptor 3, and make sure of what was
+# opened: a regular file, of a size worth editing, at exactly this path.
+have=false
+before=""
+handle="/proc/$$/fd/3"
+if [ -e "$name" ] || [ -L "$name" ]; then
+  [ ! -L "$name" ] || fail 'the user rules file is a symbolic link; edit it by hand'
+  [ -f "$name" ] || fail 'the user rules file is not a regular file'
+  { exec 3<"$name"; } 2>/dev/null || fail 'cannot read the user rules file'
+  kind=$(/usr/bin/stat -L -c %F -- "$handle" 2>/dev/null)
+  [ "$kind" = 'regular file' ] || [ "$kind" = 'regular empty file' ] || fail 'the user rules file is not a regular file'
+  [ "$(/usr/bin/readlink -- "$handle")" = "$base/$name" ] || fail 'the user rules file changed while it was being opened; try again'
+  size=$(/usr/bin/stat -L -c %s -- "$handle" 2>/dev/null)
+  [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -le "$MAX_RULES_BYTES" ] || fail 'the user rules file is too large to edit from here'
+  before=$(identity "$handle")
+  have=true
+fi
+
+# Nothing to remove from a file that is not there.
+[ "$have" = true ] || [ "$action" = allow ] || exit 0
 
 # The three ways this domain can already be allowed (see adguard-blocked).
-forms=("@@||$host^" "@@||$host^\$important" "@@||$host^\$important,document")
+plain="@@||$host^"
+ours="@@||$host^\$important"
+tray="@@||$host^\$important,document"
 
-tmp=$(/usr/bin/mktemp -- "$dir/user.txt.XXXXXX") || { echo 'cannot write beside the user rules file' >&2; exit 1; }
-trap '/usr/bin/rm -f -- "$tmp"' EXIT
+tmp=$(/usr/bin/mktemp -- "./$name.XXXXXX") || fail 'cannot write in the AdGuard data directory'
 
-changed=false
-if [ "$action" = allow ]; then
-  already=false
-  if [ -f "$target" ]; then
-    for form in "${forms[@]}"; do
-      /usr/bin/tr -d '\r' < "$target" | /usr/bin/grep -qFx -- "$form" && already=true
-    done
-  fi
-  if [ "$already" = false ]; then
-    {
-      if [ -s "$target" ]; then
-        /usr/bin/cat -- "$target"
-        # Start the new rule on its own line.
-        [ -z "$(/usr/bin/tail -c 1 -- "$target")" ] || echo
-      fi
-      printf '%s\n' "${forms[1]}"
-    } > "$tmp" || { echo 'could not write the user rules' >&2; exit 1; }
-    changed=true
-  fi
+# One pass over the opened file writes the new content. Exit status 3 means
+# there was nothing to change.
+if [ "$have" = true ]; then
+  /usr/bin/head -c "$MAX_RULES_BYTES" <&3 | /usr/bin/awk -v action="$action" -v a="$plain" -v b="$ours" -v c="$tray" '
+    { line = $0; sub(/\r$/, "", line); hit = (line == a || line == b || line == c) }
+    hit { found = 1; if (action == "remove") next }
+    { print }
+    END {
+      if (action == "allow") { if (found) exit 3; print b }
+      else if (!found) exit 3
+    }' > "$tmp"
+  status=("${PIPESTATUS[@]}")
+  [ "${status[0]}" = 0 ] || fail 'could not read the user rules'
+  case "${status[1]}" in
+    0) ;;
+    3) exit 0 ;;
+    *) fail 'could not write the user rules' ;;
+  esac
+  /usr/bin/chmod --reference="$handle" -- "$tmp" 2>/dev/null || fail 'could not write the user rules'
 else
-  if [ -f "$target" ]; then
-    /usr/bin/awk -v a="${forms[0]}" -v b="${forms[1]}" -v c="${forms[2]}" '
-      { line = $0; sub(/\r$/, "", line) }
-      line == a || line == b || line == c { dropped = 1; next }
-      { print }
-      END { exit dropped ? 0 : 3 }' "$target" > "$tmp"
-    case $? in
-      0) changed=true ;;
-      3) ;;
-      *) echo 'could not read the user rules' >&2; exit 1 ;;
-    esac
-  fi
+  printf '%s\n' "$ours" > "$tmp" || fail 'could not write the user rules'
+  /usr/bin/chmod 644 -- "$tmp" || fail 'could not write the user rules'
 fi
+written=$(/usr/bin/stat -c '%d:%i' -- "$tmp") || fail 'could not write the user rules'
 
-[ "$changed" = true ] || exit 0
-
-if [ -f "$target" ]; then
-  /usr/bin/chmod --reference="$target" -- "$tmp" 2>/dev/null
+# Publish. The name must still be the file that was read, unchanged, or still
+# be absent; then one rename puts the new file in its place.
+if [ "$have" = true ]; then
+  [ ! -L "$name" ] && [ "$name" -ef "$handle" ] && [ "$(identity "$handle")" = "$before" ] \
+    || fail 'the user rules file changed while it was being edited; try again'
+  /usr/bin/mv -T -f -- "$tmp" "$name" 2>/dev/null || fail 'could not replace the user rules file'
 else
-  /usr/bin/chmod 644 -- "$tmp"
+  # link(2) fails if the name exists, so this cannot overwrite anything.
+  /usr/bin/ln -T -- "$tmp" "$name" 2>/dev/null || fail 'the user rules file appeared while it was being created; try again'
+  /usr/bin/rm -f -- "$tmp"
 fi
-/usr/bin/mv -f -- "$tmp" "$target" || { echo 'could not replace the user rules file' >&2; exit 1; }
+tmp=""
+
+# Only now is it done: the file AdGuard will read, found through its own
+# path, has to be the regular file written above.
+[ ! -L "$name" ] && [ -f "$name" ] && [ "$(/usr/bin/stat -c '%d:%i' -- "$name" 2>/dev/null)" = "$written" ] \
+  && [ ! -L "$data/$name" ] && [ "$data/$name" -ef "$name" ] \
+  || fail 'the user rules file was replaced while it was being written; the rule may not be in effect'
 
 # try-restart leaves a stopped proxy stopped; it reads the rules when started.
-/usr/bin/systemctl --user try-restart -- "$unit" || { echo "rule saved, but $unit did not restart" >&2; exit 1; }
+/usr/bin/systemctl --user try-restart -- "$unit" || fail "rule saved, but $unit did not restart"

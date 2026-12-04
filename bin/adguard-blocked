@@ -7,10 +7,14 @@
 # blocked log line only the host is taken, never the path, the app or the
 # address, and only the eight most blocked hosts are printed.
 #
-# The work is bounded: at most MAX_BYTES of log (newest files first) is read,
-# at most MAX_HOSTS distinct hosts are counted, the eight are picked in one
-# pass without sorting, and the scan has its own deadline. Service.qml also
-# starts this under `timeout`, which stops the whole process group.
+# The work is bounded. Each log is opened once; its size is taken from that
+# open handle and exactly that many bytes are read from the same handle, so a
+# log that grows or is replaced after the measurement cannot add to the read.
+# At most MAX_BYTES are read in all (newest files first), at most MAX_HOSTS
+# distinct hosts are counted, and the eight are picked in one pass without
+# sorting. The whole script re-runs itself under `timeout`, which stops it and
+# everything it started after SCAN_SECONDS; Service.qml starts it under a
+# second `timeout` as well.
 #
 # Usage: adguard-blocked [recent|today]
 set -uo pipefail
@@ -25,7 +29,17 @@ SCAN_SECONDS=10
 window="${1:-recent}"
 case "$window" in recent|today) ;; *) echo 'invalid window' >&2; exit 2 ;; esac
 
-data="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli"
+# From here on everything runs under one deadline. `timeout` makes a process
+# group of the script and its children and stops the group when time is up,
+# or when the caller's own timeout passes a signal on to it.
+if [ "${ADGUARD_BLOCKED_BOUNDED:-}" != 1 ]; then
+  exec /usr/bin/env ADGUARD_BLOCKED_BOUNDED=1 /usr/bin/timeout -k 2 -- "$SCAN_SECONDS" /usr/bin/bash "$0" "$window"
+fi
+
+# A relative XDG_DATA_HOME is invalid and ignored, as the XDG spec says.
+share="${XDG_DATA_HOME:-}"
+[[ "$share" == /* ]] || share="$HOME/.local/share"
+data="$share/adguard-cli"
 log="$data/logs/access.log"
 
 today=$(/usr/bin/date +%d.%m.%Y)
@@ -39,25 +53,40 @@ fi
 
 # Today's lines are in access.log and in any rotated log written to today.
 # Newest first, until the byte budget is spent: a day with more log than that
-# is counted from its most recent part.
-files=()
+# is counted from its most recent part. Each file is opened here, once, and
+# measured through the open handle; `handles` and `sizes` are what gets read.
+handles=()
+sizes=()
 budget=$MAX_BYTES
 for f in "$log" "$log".{1..9}; do
   [ -f "$f" ] && [ -r "$f" ] || continue
-  read -r mtime size < <(/usr/bin/stat -c '%Y %s' -- "$f" 2>/dev/null) || continue
-  [[ "$mtime" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] || continue
-  [ "$f" = "$log" ] || [ "$mtime" -ge "$midnight" ] || continue
-  [ "$size" -le "$budget" ] || break
-  budget=$((budget - size))
-  files+=("$f")
+  { exec {fd}<"$f"; } 2>/dev/null || continue
+  read -r kind mtime size < <(/usr/bin/stat -L -c '%f %Y %s' -- "/proc/$$/fd/$fd" 2>/dev/null)
+  # File type bits 0x8000: a regular file, whatever the path names by now.
+  if [[ "${kind:-}" =~ ^8[0-9a-f]{3}$ && "${mtime:-}" =~ ^[0-9]+$ && "${size:-}" =~ ^[0-9]+$ ]] \
+     && { [ "$f" = "$log" ] || [ "$mtime" -ge "$midnight" ]; } && [ "$size" -le "$budget" ]; then
+    budget=$((budget - size))
+    handles+=("$fd")
+    sizes+=("$size")
+  else
+    exec {fd}<&-
+    # An older log, or one that does not fit: nothing past it is wanted.
+    [[ "${size:-x}" =~ ^[0-9]+$ ]] && [ "$f" != "$log" ] && break
+  fi
 done
 
 domains='[]'
-if [ "${#files[@]}" -gt 0 ]; then
-  # --foreground keeps awk in this script's process group, so a signal to the
-  # group from the caller's timeout reaches it too.
-  domains=$(/usr/bin/timeout --foreground -k 2 -- "$SCAN_SECONDS" /usr/bin/awk \
+if [ "${#handles[@]}" -gt 0 ]; then
+  # Oldest first, so the log still being written comes last and a line it has
+  # not finished is the final record, which awk leaves out (RT is empty).
+  # `head -c` stops at the measured size of each handle; the second `head -c`
+  # holds the total to the budget whatever happens upstream.
+  domains=$(
+    for ((i = ${#handles[@]} - 1; i >= 0; i--)); do
+      /usr/bin/head -c "${sizes[i]}" <&"${handles[i]}" 2>/dev/null
+    done | /usr/bin/head -c "$MAX_BYTES" | /usr/bin/awk \
       -v today="$today" -v cutoff="$cutoff" -v top="$TOP" -v max_hosts="$MAX_HOSTS" '
+      RT == "" { next }
       substr($0, 1, 10) != today || $2 < cutoff { next }
       {
         cut = index($0, " -- "); line = cut ? substr($0, 1, cut) : $0
@@ -85,23 +114,25 @@ if [ "${#files[@]}" -gt 0 ]; then
           printf "%d\t%s\n", seen[best], best
           delete seen[best]
         }
-      }' "${files[@]}" 2>/dev/null \
+      }' 2>/dev/null \
     | /usr/bin/head -c 8192 \
     | /usr/bin/jq -Rcn '[inputs | split("\t") | select(length == 2) | {host: .[1], count: (.[0] | tonumber)}]')
   [ -n "$domains" ] || domains='[]'
 fi
 
 # Allow rules this plugin (`$important`) or adguard-tray (`$important,document`)
-# wrote, or the plain form. Like adguard-rules, the file is only read when it
-# is a regular file that really lies inside AdGuard's data directory.
+# wrote, or the plain form. As in adguard-rules: from inside the data
+# directory, a regular file and never a symbolic link, opened once, checked
+# after the open, and read from that handle.
 allowed='[]'
-base=$(/usr/bin/realpath -e -- "$data" 2>/dev/null)
-rules=$(/usr/bin/realpath -m -- "${base:-/nonexistent}/user.txt" 2>/dev/null)
-if [ -n "$base" ] && [[ "$rules" == "$base"/* ]] && [ -f "$rules" ] && [ -r "$rules" ]; then
-  allowed=$(/usr/bin/head -c 262144 -- "$rules" | /usr/bin/tr -d '\r' \
-    | /usr/bin/sed -nE 's/^@@\|\|([a-z0-9]([a-z0-9.-]*[a-z0-9])?)\^(\$important(,document)?)?$/\1/p' \
-    | /usr/bin/awk '!seen[$0]++' | /usr/bin/head -n "$MAX_ALLOWED" | /usr/bin/jq -Rcn '[inputs]')
-  [ -n "$allowed" ] || allowed='[]'
+if cd -P -- "$data" 2>/dev/null && [ ! -L user.txt ] && [ -f user.txt ] && { exec {rules}<user.txt; } 2>/dev/null; then
+  kind=$(/usr/bin/stat -L -c %f -- "/proc/$$/fd/$rules" 2>/dev/null)
+  if [[ "$kind" =~ ^8[0-9a-f]{3}$ ]] && [ "$(/usr/bin/readlink -- "/proc/$$/fd/$rules")" = "$PWD/user.txt" ]; then
+    allowed=$(/usr/bin/head -c 262144 <&"$rules" | /usr/bin/tr -d '\r' \
+      | /usr/bin/sed -nE 's/^@@\|\|([a-z0-9]([a-z0-9.-]*[a-z0-9])?)\^(\$important(,document)?)?$/\1/p' \
+      | /usr/bin/awk '!seen[$0]++' | /usr/bin/head -n "$MAX_ALLOWED" | /usr/bin/jq -Rcn '[inputs]')
+    [ -n "$allowed" ] || allowed='[]'
+  fi
 fi
 
 /usr/bin/jq -cn --arg window "$window" --argjson domains "$domains" --argjson allowed "$allowed" \

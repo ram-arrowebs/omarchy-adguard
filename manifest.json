@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ram.adguard",
   "name": "AdGuard",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "author": "ram",
   "license": "MIT",
   "description": "AdGuard CLI in the bar: shows whether the ad-blocking proxy is running, toggles the user service, counts the ads and trackers blocked today and in total, lists the most blocked domains with one-click allow, and switches filter lists.",

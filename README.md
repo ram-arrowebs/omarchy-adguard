@@ -174,15 +174,21 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   shell are a second, later bound.
 - **Blocked tab**: while it is showing, `bin/adguard-blocked` reads today's
   access log lines and AdGuard's user rules and prints the eight most blocked
-  host names and the allowed ones. The scan is bounded: at most 32 MiB of log,
-  newest files first, at most 4096 distinct hosts counted, and the eight
-  picked in one pass without sorting. Allow and Remove run
-  `bin/adguard-rules`, which accepts only a plain host name, rewrites
-  `user.txt` through a temporary file and a rename, keeps every other line,
-  and runs `systemctl --user try-restart -- <unit>`. If `user.txt` is a
-  symbolic link, it is followed only when it ends at a regular file inside
-  AdGuard's data directory; a link leading anywhere else is refused and
-  nothing is written.
+  host names and the allowed ones. The scan is bounded: each log is opened
+  once, measured through that open handle, and exactly that many bytes are
+  read from the same handle, so a log that grows or is replaced meanwhile adds
+  nothing; at most 32 MiB in all, newest files first, at most 4096 distinct
+  hosts counted, the eight picked in one pass without sorting, and the whole
+  script under its own 10 s `timeout`. Allow and Remove run
+  `bin/adguard-rules`, which accepts only a plain host name, keeps every other
+  line, and runs `systemctl --user try-restart -- <unit>`. It works from
+  inside AdGuard's data directory, refuses a `user.txt` that is a symbolic
+  link, opens the file once and reads from that handle, writes the new
+  content to a temporary file beside it, publishes it with `mv -T` (a rename
+  that never follows a link or enters a directory), and reports success only
+  after checking that `user.txt` is the file it wrote. If the file changes
+  while it is being edited, nothing is written and you are asked to try
+  again.
 - **Updating AdGuard CLI**: only when you press Update. The shell starts
   `/usr/bin/omarchy-launch-floating-terminal-with-presentation` with
   `bin/adguard-update`, which runs `systemctl --user stop`, `adguard-cli update
