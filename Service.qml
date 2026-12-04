@@ -5,6 +5,11 @@ import Quickshell.Io
 // Polls the adguard-cli user unit through a small helper script and runs
 // systemctl and adguard-cli actions. The panel only renders what lives here.
 //
+// Every child is started under /usr/bin/timeout (see bounded()), which puts
+// it in a process group of its own and stops that whole group at the
+// deadline or when it is signalled, so a helper's pipeline cannot outlive the
+// helper. The timers here are a second, later bound.
+//
 // The child processes use fixed executable paths, argv arrays, a byte budget
 // on what they may print, and a TERM-then-KILL stop if they outlive their
 // deadline. Nothing here needs more than the user's own session.
@@ -158,11 +163,18 @@ Item {
     return s.length > max ? s.slice(0, max) : s
   }
 
+  // `timeout` becomes the leader of a new process group holding the command
+  // and everything it starts. At the deadline, or when this side sends it
+  // TERM, it signals the whole group, then KILLs it two seconds later.
+  function bounded(seconds, command) {
+    return ["/usr/bin/timeout", "-k", "2", "--", String(seconds)].concat(command)
+  }
+
   function refresh() {
     if (statusProcess.running) return
     _statusBuffer = ""
-    statusProcess.command = ["/usr/bin/bash", helperPath, unit,
-                             showStats ? _logInode : "nostats", String(Math.floor(_logOffset))]
+    statusProcess.command = bounded(25, ["/usr/bin/bash", helperPath, unit,
+                                         showStats ? _logInode : "nostats", String(Math.floor(_logOffset))])
     statusProcess.running = true
     if (blockedWanted) refreshBlocked()
   }
@@ -170,7 +182,7 @@ Item {
   function refreshBlocked() {
     if (!blockedWanted || blockedProcess.running) return
     _blockedBuffer = ""
-    blockedProcess.command = ["/usr/bin/bash", blockedHelperPath, blockedWindow === "today" ? "today" : "recent"]
+    blockedProcess.command = bounded(12, ["/usr/bin/bash", blockedHelperPath, blockedWindow === "today" ? "today" : "recent"])
     blockedProcess.running = true
   }
 
@@ -179,7 +191,7 @@ Item {
     actionStatus = label
     lastError = ""
     _errorBuffer = ""
-    actionProcess.command = command
+    actionProcess.command = bounded(85, command)
     actionProcess.running = true
     return true
   }
@@ -416,6 +428,9 @@ Item {
     blockedLoaded = true
   }
 
+  // The process signalled is the `timeout` from bounded(), which passes the
+  // TERM on to its whole group. The KILL timers below fire well after
+  // timeout's own two-second KILL of that group.
   function overflow(proc, timer) {
     proc.signal(15)
     timer.restart()
@@ -443,9 +458,10 @@ Item {
       root._statusBuffer = ""
     }
   }
-  // The helper has its own 10s deadline per child; this is the outer bound.
+  // The helper has a 10s deadline per child and runs under a 25s timeout;
+  // this is the outer bound.
   Timer { id: statusDeadline; interval: 30000; onTriggered: root.overflow(statusProcess, statusKill) }
-  Timer { id: statusKill; interval: 2000; onTriggered: statusProcess.signal(9) }
+  Timer { id: statusKill; interval: 5000; onTriggered: statusProcess.signal(9) }
 
   Process {
     id: actionProcess
@@ -483,7 +499,7 @@ Item {
   }
   // check-update downloads filter data, so actions get a longer bound.
   Timer { id: actionDeadline; interval: 90000; onTriggered: root.overflow(actionProcess, actionKill) }
-  Timer { id: actionKill; interval: 2000; onTriggered: actionProcess.signal(9) }
+  Timer { id: actionKill; interval: 5000; onTriggered: actionProcess.signal(9) }
 
   Process {
     id: blockedProcess
@@ -507,7 +523,7 @@ Item {
     }
   }
   Timer { id: blockedDeadline; interval: 15000; onTriggered: root.overflow(blockedProcess, blockedKill) }
-  Timer { id: blockedKill; interval: 2000; onTriggered: blockedProcess.signal(9) }
+  Timer { id: blockedKill; interval: 5000; onTriggered: blockedProcess.signal(9) }
 
   Timer {
     id: settleTimer

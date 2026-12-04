@@ -165,15 +165,24 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   notifications. Inside
   `bin/adguard-state` the output of each is capped (8 KiB; 256 KiB for the filter listing), given a 10 s
   deadline through `timeout`, filtered by `sed`, `grep` and `awk`, and turned
-  into one JSON line with `jq`. The shell side caps the helper's output again
-  and stops it with TERM then KILL if it outlives 30 s (90 s for the actions
-  you start, since Check downloads data).
+  into one JSON line with `jq`. The shell side caps the helper's output again.
+- **Deadlines**: the shell starts every helper and command under
+  `/usr/bin/timeout -k 2`, which puts it in a process group of its own and
+  stops that whole group, pipelines included, at the deadline (25 s for the
+  state helper, 12 s for the Blocked tab, 85 s for the actions you start,
+  since Check downloads data) or when the shell signals it. Timers in the
+  shell are a second, later bound.
 - **Blocked tab**: while it is showing, `bin/adguard-blocked` reads today's
   access log lines and AdGuard's user rules and prints the eight most blocked
-  host names and the allowed ones. Allow and Remove run `bin/adguard-rules`,
-  which accepts only a plain host name, rewrites `user.txt` through a
-  temporary file and a rename, keeps every other line, and runs `systemctl
-  --user try-restart -- <unit>`.
+  host names and the allowed ones. The scan is bounded: at most 32 MiB of log,
+  newest files first, at most 4096 distinct hosts counted, and the eight
+  picked in one pass without sorting. Allow and Remove run
+  `bin/adguard-rules`, which accepts only a plain host name, rewrites
+  `user.txt` through a temporary file and a rename, keeps every other line,
+  and runs `systemctl --user try-restart -- <unit>`. If `user.txt` is a
+  symbolic link, it is followed only when it ends at a regular file inside
+  AdGuard's data directory; a link leading anywhere else is refused and
+  nothing is written.
 - **Updating AdGuard CLI**: only when you press Update. The shell starts
   `/usr/bin/omarchy-launch-floating-terminal-with-presentation` with
   `bin/adguard-update`, which runs `systemctl --user stop`, `adguard-cli update

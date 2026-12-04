@@ -5,7 +5,10 @@
 #
 # The only file written is ~/.local/share/adguard-cli/user.txt, through a
 # temporary file beside it and a rename, so a failed write cannot truncate it.
-# Every other line in the file is kept as it is.
+# Every other line in the file is kept as it is. If user.txt is a symbolic
+# link, it is followed only when it ends at a regular file inside AdGuard's
+# data directory; a link that leads anywhere else is refused, so this can
+# never rewrite an unrelated file.
 #
 # Usage: adguard-rules allow|remove <domain> [unit]
 set -uo pipefail
@@ -29,9 +32,15 @@ valid=true
 [[ "$host" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]] || valid=false
 [ "$valid" = true ] || { echo 'not a valid domain' >&2; exit 2; }
 
-file="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli/user.txt"
-# A symlinked rules file is written through the link, not replaced by a copy.
-target=$(/usr/bin/realpath -m -- "$file") || { echo 'cannot resolve the user rules file' >&2; exit 1; }
+data="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli"
+# Both ends are resolved, so the comparison below is between real paths.
+base=$(/usr/bin/realpath -e -- "$data" 2>/dev/null) && [ -d "$base" ] \
+  || { echo 'AdGuard data directory not found' >&2; exit 1; }
+target=$(/usr/bin/realpath -m -- "$base/user.txt") || { echo 'cannot resolve the user rules file' >&2; exit 1; }
+case "$target" in
+  "$base"/*) ;;
+  *) echo 'the user rules file links outside the AdGuard data directory; edit it by hand' >&2; exit 1 ;;
+esac
 dir=$(/usr/bin/dirname -- "$target")
 [ -d "$dir" ] || { echo 'AdGuard data directory not found' >&2; exit 1; }
 [ ! -e "$target" ] || [ -f "$target" ] || { echo 'the user rules file is not a regular file' >&2; exit 1; }

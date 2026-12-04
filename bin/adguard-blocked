@@ -7,6 +7,11 @@
 # blocked log line only the host is taken, never the path, the app or the
 # address, and only the eight most blocked hosts are printed.
 #
+# The work is bounded: at most MAX_BYTES of log (newest files first) is read,
+# at most MAX_HOSTS distinct hosts are counted, the eight are picked in one
+# pass without sorting, and the scan has its own deadline. Service.qml also
+# starts this under `timeout`, which stops the whole process group.
+#
 # Usage: adguard-blocked [recent|today]
 set -uo pipefail
 LC_ALL=C
@@ -14,12 +19,14 @@ export LC_ALL
 
 TOP=8
 MAX_ALLOWED=50
+MAX_BYTES=$((32 * 1024 * 1024))
+MAX_HOSTS=4096
+SCAN_SECONDS=10
 window="${1:-recent}"
 case "$window" in recent|today) ;; *) echo 'invalid window' >&2; exit 2 ;; esac
 
 data="${XDG_DATA_HOME:-$HOME/.local/share}/adguard-cli"
 log="$data/logs/access.log"
-rules="$data/user.txt"
 
 today=$(/usr/bin/date +%d.%m.%Y)
 midnight=$(/usr/bin/date -d 'today 00:00' +%s)
@@ -30,19 +37,27 @@ if [ "$window" = recent ]; then
   [ "${ago%% *}" = "$today" ] && cutoff="${ago##* }"
 fi
 
-# Rotated logs written to today can still hold today's lines.
+# Today's lines are in access.log and in any rotated log written to today.
+# Newest first, until the byte budget is spent: a day with more log than that
+# is counted from its most recent part.
 files=()
-for n in 9 8 7 6 5 4 3 2 1; do
-  f="$log.$n"
-  [ -r "$f" ] || continue
-  mtime=$(/usr/bin/stat -c %Y -- "$f" 2>/dev/null) || continue
-  [[ "$mtime" =~ ^[0-9]+$ ]] && [ "$mtime" -ge "$midnight" ] && files+=("$f")
+budget=$MAX_BYTES
+for f in "$log" "$log".{1..9}; do
+  [ -f "$f" ] && [ -r "$f" ] || continue
+  read -r mtime size < <(/usr/bin/stat -c '%Y %s' -- "$f" 2>/dev/null) || continue
+  [[ "$mtime" =~ ^[0-9]+$ && "$size" =~ ^[0-9]+$ ]] || continue
+  [ "$f" = "$log" ] || [ "$mtime" -ge "$midnight" ] || continue
+  [ "$size" -le "$budget" ] || break
+  budget=$((budget - size))
+  files+=("$f")
 done
-[ -r "$log" ] && files+=("$log")
 
 domains='[]'
 if [ "${#files[@]}" -gt 0 ]; then
-  domains=$(/usr/bin/cat -- "${files[@]}" 2>/dev/null | /usr/bin/awk -v today="$today" -v cutoff="$cutoff" '
+  # --foreground keeps awk in this script's process group, so a signal to the
+  # group from the caller's timeout reaches it too.
+  domains=$(/usr/bin/timeout --foreground -k 2 -- "$SCAN_SECONDS" /usr/bin/awk \
+      -v today="$today" -v cutoff="$cutoff" -v top="$TOP" -v max_hosts="$MAX_HOSTS" '
       substr($0, 1, 10) != today || $2 < cutoff { next }
       {
         cut = index($0, " -- "); line = cut ? substr($0, 1, cut) : $0
@@ -56,18 +71,33 @@ if [ "${#files[@]}" -gt 0 ]; then
         sub(/:[0-9]+$/, "", host); sub(/\.$/, "", host)
         if (length(host) > 253 || index(host, ".") == 0) next
         if (host !~ /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/) next
+        # Hosts beyond the cap are not tracked, so memory stays bounded.
+        if (!(host in seen)) { if (distinct >= max_hosts) next; distinct++ }
         seen[host]++
       }
-      END { for (host in seen) printf "%d\t%s\n", seen[host], host }' \
-    | /usr/bin/sort -t "$(printf '\t')" -k1,1nr -k2,2 | /usr/bin/head -n "$TOP" \
+      END {
+        # Pick the most blocked `top` times over; ties go to the earlier name.
+        for (rank = 0; rank < top; rank++) {
+          best = ""
+          for (host in seen)
+            if (best == "" || seen[host] > seen[best] || (seen[host] == seen[best] && host < best)) best = host
+          if (best == "") break
+          printf "%d\t%s\n", seen[best], best
+          delete seen[best]
+        }
+      }' "${files[@]}" 2>/dev/null \
+    | /usr/bin/head -c 8192 \
     | /usr/bin/jq -Rcn '[inputs | split("\t") | select(length == 2) | {host: .[1], count: (.[0] | tonumber)}]')
   [ -n "$domains" ] || domains='[]'
 fi
 
 # Allow rules this plugin (`$important`) or adguard-tray (`$important,document`)
-# wrote, or the plain form.
+# wrote, or the plain form. Like adguard-rules, the file is only read when it
+# is a regular file that really lies inside AdGuard's data directory.
 allowed='[]'
-if [ -r "$rules" ]; then
+base=$(/usr/bin/realpath -e -- "$data" 2>/dev/null)
+rules=$(/usr/bin/realpath -m -- "${base:-/nonexistent}/user.txt" 2>/dev/null)
+if [ -n "$base" ] && [[ "$rules" == "$base"/* ]] && [ -f "$rules" ] && [ -r "$rules" ]; then
   allowed=$(/usr/bin/head -c 262144 -- "$rules" | /usr/bin/tr -d '\r' \
     | /usr/bin/sed -nE 's/^@@\|\|([a-z0-9]([a-z0-9.-]*[a-z0-9])?)\^(\$important(,document)?)?$/\1/p' \
     | /usr/bin/awk '!seen[$0]++' | /usr/bin/head -n "$MAX_ALLOWED" | /usr/bin/jq -Rcn '[inputs]')
