@@ -4,7 +4,11 @@
 # it starts.
 #
 # The only file written is user.txt in AdGuard's data directory
-# (~/.local/share/adguard-cli). Every other line in it is kept as it is.
+# (~/.local/share/adguard-cli). Every other line in it is kept byte for byte.
+#
+# The file is edited in place, never replaced by a new one, so its owner,
+# group, mode, ACL, extended attributes and hard links stay exactly as they
+# were and nobody gains access they did not have.
 #
 # How the write stays on that one file, even if something replaces a path
 # while this runs:
@@ -13,13 +17,16 @@
 #     path component afterwards cannot move the work elsewhere.
 #   - user.txt must be a regular file. A symbolic link is refused, wherever it
 #     points.
-#   - The file is opened once. What that handle refers to is checked after the
-#     open, and the content is read from the handle, never from the path again.
-#   - The new content goes to a new temporary file in the same directory and is
-#     published with `mv -T`: a plain rename(2) that replaces the directory
-#     entry itself, never follows a link, and fails on a directory.
+#   - The file is opened once, read-only, as file descriptor 3. What that
+#     handle refers to is checked after the open. All reading and writing then
+#     goes through /proc/<pid>/fd/3, which the kernel resolves to the opened
+#     file itself, not to a name, so it cannot be redirected.
+#   - Allow appends one line. Remove writes the file again without the rule,
+#     compares the result, and puts the previous content back if that fails.
+#   - A file that does not exist yet is created with O_EXCL, which neither
+#     follows a link nor overwrites anything, with the mode the umask gives.
 #   - Success is reported only after checking that user.txt, reached through
-#     AdGuard's own path, is the file just written.
+#     AdGuard's own path, is still the file that was written.
 #
 # Usage: adguard-rules allow|remove <domain> [unit]
 set -uo pipefail
@@ -56,83 +63,145 @@ name=user.txt
 cd -P -- "$data" 2>/dev/null || fail 'AdGuard data directory not found'
 base=$PWD
 
-tmp=""
-trap '[ -z "$tmp" ] || /usr/bin/rm -f -- "$tmp"' EXIT
-
-# Device, inode, size and modification time of what a path or handle refers to.
-identity() { /usr/bin/stat -L -c '%d:%i:%s:%y' -- "$1" 2>/dev/null; }
-
-# Open the rules file once, as file descriptor 3, and make sure of what was
-# opened: a regular file, of a size worth editing, at exactly this path.
-have=false
-before=""
-handle="/proc/$$/fd/3"
-if [ -e "$name" ] || [ -L "$name" ]; then
-  [ ! -L "$name" ] || fail 'the user rules file is a symbolic link; edit it by hand'
-  [ -f "$name" ] || fail 'the user rules file is not a regular file'
-  { exec 3<"$name"; } 2>/dev/null || fail 'cannot read the user rules file'
-  kind=$(/usr/bin/stat -L -c %F -- "$handle" 2>/dev/null)
-  [ "$kind" = 'regular file' ] || [ "$kind" = 'regular empty file' ] || fail 'the user rules file is not a regular file'
-  [ "$(/usr/bin/readlink -- "$handle")" = "$base/$name" ] || fail 'the user rules file changed while it was being opened; try again'
-  size=$(/usr/bin/stat -L -c %s -- "$handle" 2>/dev/null)
-  [[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -le "$MAX_RULES_BYTES" ] || fail 'the user rules file is too large to edit from here'
-  before=$(identity "$handle")
-  have=true
-fi
-
-# Nothing to remove from a file that is not there.
-[ "$have" = true ] || [ "$action" = allow ] || exit 0
-
 # The three ways this domain can already be allowed (see adguard-blocked).
 plain="@@||$host^"
 ours="@@||$host^\$important"
 tray="@@||$host^\$important,document"
 
-tmp=$(/usr/bin/mktemp -- "./$name.XXXXXX") || fail 'cannot write in the AdGuard data directory'
+# Working copies for Remove live in a private directory outside the data
+# directory; they are deleted on exit unless they are the only good copy left.
+work=""
+keep=false
+cleanup() {
+  [ -n "$work" ] && [ "$keep" = false ] || return 0
+  /usr/bin/rm -f -- "$work/old" "$work/new"
+  /usr/bin/rmdir -- "$work" 2>/dev/null
+}
+trap cleanup EXIT
 
-# One pass over the opened file writes the new content. Exit status 3 means
-# there was nothing to change.
-if [ "$have" = true ]; then
-  /usr/bin/head -c "$MAX_RULES_BYTES" <&3 | /usr/bin/awk -v action="$action" -v a="$plain" -v b="$ours" -v c="$tray" '
-    { line = $0; sub(/\r$/, "", line); hit = (line == a || line == b || line == c) }
-    hit { found = 1; if (action == "remove") next }
-    { print }
-    END {
-      if (action == "allow") { if (found) exit 3; print b }
-      else if (!found) exit 3
-    }' > "$tmp"
+handle="/proc/$$/fd/3"
+
+# Device, inode, size and modification time of what a path or handle refers to.
+identity() { /usr/bin/stat -L -c '%d:%i:%s:%y' -- "$1" 2>/dev/null; }
+
+# Opens the rules file once, as file descriptor 3, and makes sure of what was
+# opened: a regular file, not a link, at exactly this path.
+open_rules() {
+  [ ! -L "$name" ] || fail 'the user rules file is a symbolic link; edit it by hand'
+  [ -f "$name" ] || fail 'the user rules file is not a regular file'
+  { exec 3<"$name"; } 2>/dev/null || fail 'cannot read the user rules file'
+  local kind
+  kind=$(/usr/bin/stat -L -c %f -- "$handle" 2>/dev/null)
+  # File type bits 0x8000: a regular file.
+  [[ "$kind" =~ ^8[0-9a-f]{3}$ ]] || fail 'the user rules file is not a regular file'
+  [ "$(/usr/bin/readlink -- "$handle")" = "$base/$name" ] || fail 'the user rules file changed while it was being opened; try again'
+}
+
+# True while user.txt, by its name here and by AdGuard's own path, is the
+# opened file.
+still_ours() {
+  [ ! -L "$name" ] && [ "$name" -ef "$handle" ] && [ ! -L "$data/$name" ] && [ "$data/$name" -ef "$handle" ]
+}
+
+finish() {
+  still_ours || fail 'the user rules file was replaced while it was being written; the rule may not be in effect'
+  exec 3<&-
+  # try-restart leaves a stopped proxy stopped; it reads the rules when started.
+  /usr/bin/systemctl --user try-restart -- "$unit" || fail "rule saved, but $unit did not restart"
+  exit 0
+}
+
+# No rules file yet: nothing to remove, or create it with the one rule.
+if [ ! -e "$name" ] && [ ! -L "$name" ]; then
+  [ "$action" = allow ] || exit 0
+  # conv=excl is O_CREAT|O_EXCL: it fails if anything, a link included, has
+  # taken the name, and the new file gets the usual mode from the umask.
+  printf '%s\n' "$ours" | /usr/bin/dd of="$name" conv=excl status=none 2>/dev/null \
+    || fail 'could not create the user rules file; try again'
+  open_rules
+  [ "$(/usr/bin/head -c 4096 <&3)" = "$ours" ] || fail 'could not write the user rules'
+  finish
+fi
+
+open_rules
+
+# One edit at a time: a second copy of this helper waits here. The lock is on
+# the opened file and goes away with it. Only a held lock (status 75) stops
+# the edit; a filesystem without locks does not.
+/usr/bin/flock -x -w 10 -E 75 3 2>/dev/null
+[ $? != 75 ] || fail 'the user rules file is being edited; try again'
+
+size=$(/usr/bin/stat -L -c %s -- "$handle" 2>/dev/null)
+[[ "$size" =~ ^[0-9]+$ ]] && [ "$size" -le "$MAX_RULES_BYTES" ] || fail 'the user rules file is too large to edit from here'
+# Opening for append without writing changes nothing; it only shows whether
+# the file can be written before anything is attempted.
+{ : >> "$handle"; } 2>/dev/null || fail 'the user rules file is not writable'
+before=$(identity "$handle")
+
+unchanged() { still_ours && [ "$(identity "$handle")" = "$before" ]; }
+
+if [ "$action" = allow ]; then
+  # Read once through the handle: is the domain allowed already (status 3),
+  # and does the file end without a newline (status 5)?
+  /usr/bin/head -c $((MAX_RULES_BYTES + 1)) <&3 | /usr/bin/awk -v a="$plain" -v b="$ours" -v c="$tray" -v max="$MAX_RULES_BYTES" '
+    {
+      bytes += length($0) + length(RT)
+      line = $0; sub(/\r$/, "", line)
+      if (line == a || line == b || line == c) found = 1
+      open_end = (RT == "")
+    }
+    END { if (bytes > max) exit 4; if (found) exit 3; exit open_end ? 5 : 0 }'
   status=("${PIPESTATUS[@]}")
   [ "${status[0]}" = 0 ] || fail 'could not read the user rules'
   case "${status[1]}" in
-    0) ;;
+    0) lead="" ;;
+    5) lead=$'\n' ;;
     3) exit 0 ;;
-    *) fail 'could not write the user rules' ;;
+    4) fail 'the user rules file is too large to edit from here' ;;
+    *) fail 'could not read the user rules' ;;
   esac
-  /usr/bin/chmod --reference="$handle" -- "$tmp" 2>/dev/null || fail 'could not write the user rules'
-else
-  printf '%s\n' "$ours" > "$tmp" || fail 'could not write the user rules'
-  /usr/bin/chmod 644 -- "$tmp" || fail 'could not write the user rules'
+  unchanged || fail 'the user rules file changed while it was being edited; try again'
+  # One appended line; nothing already in the file is rewritten.
+  { printf '%s%s\n' "$lead" "$ours" >> "$handle"; } 2>/dev/null || fail 'could not write the user rules'
+  [ "$(/usr/bin/tail -c $((${#ours} + 1)) -- "$handle" | /usr/bin/head -c 4096)" = "$ours" ] || fail 'could not write the user rules'
+  finish
 fi
-written=$(/usr/bin/stat -c '%d:%i' -- "$tmp") || fail 'could not write the user rules'
 
-# Publish. The name must still be the file that was read, unchanged, or still
-# be absent; then one rename puts the new file in its place.
-if [ "$have" = true ]; then
-  [ ! -L "$name" ] && [ "$name" -ef "$handle" ] && [ "$(identity "$handle")" = "$before" ] \
-    || fail 'the user rules file changed while it was being edited; try again'
-  /usr/bin/mv -T -f -- "$tmp" "$name" 2>/dev/null || fail 'could not replace the user rules file'
-else
-  # link(2) fails if the name exists, so this cannot overwrite anything.
-  /usr/bin/ln -T -- "$tmp" "$name" 2>/dev/null || fail 'the user rules file appeared while it was being created; try again'
-  /usr/bin/rm -f -- "$tmp"
+# Remove: the file as it is goes to `old`, the file without the rule to `new`.
+run="${XDG_RUNTIME_DIR:-}"
+[[ "$run" == /* ]] && [ -d "$run" ] && [ -w "$run" ] || run=/tmp
+work=$(/usr/bin/mktemp -d -- "$run/adguard-rules.XXXXXX") || fail 'cannot make a working copy of the user rules'
+old="$work/old"
+new="$work/new"
+
+/usr/bin/head -c $((MAX_RULES_BYTES + 1)) <&3 > "$old" || fail 'could not read the user rules'
+[ "$(/usr/bin/stat -c %s -- "$old")" -le "$MAX_RULES_BYTES" ] || fail 'the user rules file is too large to edit from here'
+
+# RT is the line ending as it was read, so every kept line, and a missing
+# final newline, come out unchanged. Status 3: the rule was not there.
+/usr/bin/awk -v a="$plain" -v b="$ours" -v c="$tray" '
+  BEGIN { ORS = "" }
+  { line = $0; sub(/\r$/, "", line) }
+  line == a || line == b || line == c { found = 1; next }
+  { print $0 RT }
+  END { if (!found) exit 3 }' "$old" > "$new"
+case $? in
+  0) ;;
+  3) exit 0 ;;
+  *) fail 'could not prepare the user rules' ;;
+esac
+
+unchanged && /usr/bin/cmp -s -- "$old" "$handle" || fail 'the user rules file changed while it was being edited; try again'
+
+# The write itself is not interrupted by a deadline or a closed terminal.
+trap '' HUP INT TERM
+if ! { /usr/bin/cat -- "$new" > "$handle" && /usr/bin/cmp -s -- "$new" "$handle"; } 2>/dev/null; then
+  if /usr/bin/cmp -s -- "$old" "$handle" \
+     || { /usr/bin/cat -- "$old" > "$handle" && /usr/bin/cmp -s -- "$old" "$handle"; } 2>/dev/null; then
+    fail 'could not write the user rules; the file is as it was'
+  fi
+  keep=true
+  fail "could not write the user rules; the file as it was is saved in $old"
 fi
-tmp=""
-
-# Only now is it done: the file AdGuard will read, found through its own
-# path, has to be the regular file written above.
-[ ! -L "$name" ] && [ -f "$name" ] && [ "$(/usr/bin/stat -c '%d:%i' -- "$name" 2>/dev/null)" = "$written" ] \
-  && [ ! -L "$data/$name" ] && [ "$data/$name" -ef "$name" ] \
-  || fail 'the user rules file was replaced while it was being written; the rule may not be in effect'
-
-# try-restart leaves a stopped proxy stopped; it reads the rules when started.
-/usr/bin/systemctl --user try-restart -- "$unit" || fail "rule saved, but $unit did not restart"
+trap - HUP INT TERM
+finish

@@ -181,14 +181,19 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   hosts counted, the eight picked in one pass without sorting, and the whole
   script under its own 10 s `timeout`. Allow and Remove run
   `bin/adguard-rules`, which accepts only a plain host name, keeps every other
-  line, and runs `systemctl --user try-restart -- <unit>`. It works from
-  inside AdGuard's data directory, refuses a `user.txt` that is a symbolic
-  link, opens the file once and reads from that handle, writes the new
-  content to a temporary file beside it, publishes it with `mv -T` (a rename
-  that never follows a link or enters a directory), and reports success only
-  after checking that `user.txt` is the file it wrote. If the file changes
-  while it is being edited, nothing is written and you are asked to try
-  again.
+  line byte for byte, and runs `systemctl --user try-restart -- <unit>`. It
+  edits `user.txt` in place and never replaces it with a new file, so the
+  file's owner, group, mode, ACL, extended attributes and hard links stay as
+  they were. It works from inside AdGuard's data directory, refuses a
+  `user.txt` that is a symbolic link, opens the file once, and reads and
+  writes only through that open handle. Allow appends one line. Remove writes
+  the file again without the rule, compares the result, and puts the previous
+  content back if the write fails; its working copies live in
+  `$XDG_RUNTIME_DIR`, not beside the rules. A `user.txt` that does not exist
+  yet is created with `O_EXCL` and the mode your umask gives. Success is
+  reported only after checking that `user.txt` is still the file that was
+  written. If the file changes while it is being edited, nothing is written
+  and you are asked to try again.
 - **Updating AdGuard CLI**: only when you press Update. The shell starts
   `/usr/bin/omarchy-launch-floating-terminal-with-presentation` with
   `bin/adguard-update`, which runs `systemctl --user stop`, `adguard-cli update
