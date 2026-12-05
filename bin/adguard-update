@@ -7,11 +7,13 @@
 # stopped first and started again afterwards, whether the update succeeded,
 # failed or was interrupted.
 #
-# One update at a time. The whole of it, from stopping the proxy to starting
-# it again, runs under an exclusive lock on this script file (no lock file is
-# made). A second copy started meanwhile says so and leaves without touching
-# the proxy, so it can neither start the proxy under a running update nor
-# find it stopped by one.
+# One thing at a time. The whole update, from stopping the proxy to starting
+# it again, runs under the per-user AdGuard lock (see adguard-lock; no lock
+# file is made). The panel's own actions take the same lock, so while an
+# update runs nothing from the panel, from the bar on a second screen or from
+# the command line can start, stop or restart the proxy, and a second update
+# says so and leaves without touching it. If an action is running when the
+# update starts, the update waits up to twenty seconds for it.
 #
 # The update and the restart are reported separately, at the end and in the
 # exit status:
@@ -19,7 +21,7 @@
 #   1  the update failed or was interrupted; the proxy is as it was before
 #   3  the update went through, but the proxy could not be started again
 #   4  the update failed, and the proxy could not be started again
-#   5  another update is running; nothing was touched
+#   5  another update or a panel action is running; nothing was touched
 #   2  wrong arguments
 #
 # Usage: adguard-update [unit]
@@ -43,12 +45,15 @@ done
 # The lock is held on file descriptor 9 until this script ends; the commands
 # it runs are started without that descriptor (9<&-), so nothing they leave
 # behind can keep the lock.
-{ exec 9<"$0"; } 2>/dev/null || { echo 'Cannot open the update lock, so the update was not started.' >&2; exit 1; }
-/usr/bin/flock -n -E 75 9
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+# shellcheck source=bin/adguard-lock
+. "$here/adguard-lock" || { echo 'Cannot load the AdGuard lock, so the update was not started.' >&2; exit 1; }
+adguard_lock 20
 case $? in
   0) ;;
-  75) echo 'Another AdGuard CLI update is already running. Nothing was changed from here.' >&2; exit 5 ;;
-  *) echo 'Cannot take the update lock, so the update was not started.' >&2; exit 1 ;;
+  75) echo 'AdGuard is busy: another update or a panel action is running. Nothing was changed from here.' >&2; exit 5 ;;
+  *) echo 'There is no per-user runtime directory to lock, so the update was not started.' >&2; exit 1 ;;
 esac
 
 version() { "$cli" --version 9<&- 2>/dev/null | /usr/bin/head -n 1; }

@@ -1,0 +1,36 @@
+#!/usr/bin/bash
+# Runs one systemctl or adguard-cli command while holding the per-user AdGuard
+# lock (see adguard-lock). Service.qml starts every action through this, so
+# none of them can run while AdGuard CLI is being updated, or while another
+# action from the bar on a second screen or from the command line is running.
+#
+# If the lock is held, it waits two seconds, then says so and exits with
+# status 75 without running anything. Otherwise the exit status is the
+# command's own.
+#
+# Usage: adguard-locked /usr/bin/systemctl|<adguard-cli> [arguments...]
+set -uo pipefail
+LC_ALL=C
+export LC_ALL
+
+# Only the two programs the panel acts through.
+case "${1:-}" in
+  /usr/bin/systemctl|/usr/local/bin/adguard-cli|/usr/bin/adguard-cli) ;;
+  *) echo 'usage: adguard-locked /usr/bin/systemctl|<adguard-cli> [arguments...]' >&2; exit 2 ;;
+esac
+
+here="${BASH_SOURCE[0]%/*}"
+[ "$here" != "${BASH_SOURCE[0]}" ] || here=.
+# shellcheck source=bin/adguard-lock
+. "$here/adguard-lock" || { echo 'cannot load the AdGuard lock' >&2; exit 1; }
+
+adguard_lock 2
+case $? in
+  0) ;;
+  75) echo 'AdGuard is being updated or changed by another action; try again when that has finished' >&2; exit 75 ;;
+  *) echo 'There is no per-user runtime directory to lock, so nothing was done' >&2; exit 1 ;;
+esac
+
+# Not exec: this script keeps the lock until the command has finished, and
+# the command itself does not inherit it.
+"$@" 9<&-

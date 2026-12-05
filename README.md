@@ -185,14 +185,24 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   --verbose` and `systemctl --user start` in that terminal. The download and
   installation are AdGuard's own updater; if it asks for a password, it asks
   you, in the terminal. All of it, from stopping the proxy to starting it
-  again, runs under an exclusive lock on the helper script itself (no lock
-  file is made), so a second update started meanwhile leaves at once without
-  touching the proxy. The helper reports the update and the restart
-  separately: exit status 0 means both went well, 1 that the update failed and
-  the proxy is back, 3 that the update went through but the proxy could not be
-  started again, 4 that both failed, 5 that another update was running. A
+  again, runs under the lock described next. The helper reports the update and
+  the restart separately: exit status 0 means both went well, 1 that the
+  update failed and the proxy is back, 3 that the update went through but the
+  proxy could not be started again, 4 that both failed, 5 that another update
+  or a panel action was running. A
   proxy that starts and stops again within two seconds counts as not started,
   and the terminal then says how to start it yourself.
+- **One thing at a time**: everything the plugin does to the service takes
+  one lock per user first: Start, Stop, Restart, Start at boot, the DNS and
+  filter list switches, Check, and the update. The panel's actions run through
+  `bin/adguard-locked`, which wraps the one `systemctl` or `adguard-cli`
+  command; the update holds the lock from before it stops the proxy until
+  after it has started it again. So while an update runs, nothing from the
+  panel, from the bar on a second screen or from `omarchy-shell` can start or
+  restart the proxy under it: the action waits two seconds, then says AdGuard
+  is busy and does nothing. An update started during an action waits up to
+  twenty seconds for it. The lock is an `flock` on your runtime directory,
+  `/run/user/<uid>`, found by user id; no lock file is created.
 - **Inputs it trusts**: the `unit` setting is accepted only when it is a plain
   unit name ending in `.service`; otherwise the default is used. Every value
   read back from systemd or AdGuard is matched against a short allowlist or an

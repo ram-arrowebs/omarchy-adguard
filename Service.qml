@@ -102,6 +102,7 @@ Item {
   property string cliVersion: ""
   property string updateVersion: ""
   readonly property bool updateAvailable: cliPath !== "" && updateVersion !== "" && updateVersion !== cliVersion
+  readonly property string lockedHelperPath: Qt.resolvedUrl("bin/adguard-locked").toString().replace(/^file:\/\//, "")
   readonly property string updateHelperPath: Qt.resolvedUrl("bin/adguard-update").toString().replace(/^file:\/\//, "")
   readonly property string terminalLauncher: "/usr/bin/omarchy-launch-floating-terminal-with-presentation"
 
@@ -189,7 +190,10 @@ Item {
     actionStatus = label
     lastError = ""
     _errorBuffer = ""
-    actionProcess.command = bounded(85, command)
+    // Every action runs under the per-user AdGuard lock that the updater
+    // also holds (bin/adguard-lock), so none of them can start, stop or
+    // change the proxy while an update needs it stopped.
+    actionProcess.command = bounded(85, ["/usr/bin/bash", lockedHelperPath].concat(command))
     actionProcess.running = true
     return true
   }
@@ -264,10 +268,11 @@ Item {
   // Opens a terminal that stops the proxy, runs `adguard-cli update` and
   // starts the proxy again. A terminal because the update takes a while,
   // prints what it does, and AdGuard's installer may ask for a password.
-  // The helper holds a lock for all of that, so a second update, from here,
-  // from the bar on another screen or from the command line, cannot overlap
-  // the first; it says so in its terminal and leaves the proxy alone. A
-  // second press within a few seconds does not open a terminal at all.
+  // The helper holds the per-user AdGuard lock for all of that, the same
+  // one `run` takes for every action, so neither a second update nor Start,
+  // Stop or Restart, from here, from the bar on another screen or from the
+  // command line, can touch the proxy meanwhile. A second press within a few
+  // seconds does not open a terminal at all.
   property real _updateStarted: 0
   function update() {
     if (!updateAvailable) return false

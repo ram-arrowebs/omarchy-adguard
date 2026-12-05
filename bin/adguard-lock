@@ -1,0 +1,39 @@
+# Sourced by adguard-locked and adguard-update; not run on its own.
+#
+# One lock per user for everything this plugin does to the AdGuard service:
+# starting, stopping, restarting and enabling it, changing its settings, and
+# updating AdGuard CLI. While one of them holds the lock the others wait a
+# moment and then decline, so the panel cannot start the proxy under an update
+# that needs it stopped.
+#
+# The lock is an flock on the user's runtime directory, /run/user/<uid>:
+#   - stable: it is there for as long as the user's systemd instance, which
+#     is as long as any user service can run, and it does not change when
+#     the plugin is updated or installed twice;
+#   - per user: named by the numeric user id, not by the environment, and
+#     only this user can open it;
+#   - nothing is created: the directory itself is locked, opened read-only on
+#     file descriptor 9.
+# The lock ends when descriptor 9 closes, which is when the calling script
+# ends. Start other programs with `9<&-` so they do not inherit it.
+#
+# adguard_lock <seconds to wait>
+#   returns 0   locked
+#           75  someone else holds it
+#           1   there is no usable runtime directory
+adguard_lock() {
+  local uid dir
+  uid=$(/usr/bin/id -u) || return 1
+  [[ "$uid" =~ ^[0-9]+$ ]] || return 1
+  dir="/run/user/$uid"
+  [ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+  { exec 9<"$dir"; } 2>/dev/null || return 1
+  # What was opened has to be a directory that belongs to this user.
+  [ "$(/usr/bin/stat -L -c '%F %u' -- "/proc/$$/fd/9" 2>/dev/null)" = "directory $uid" ] || { exec 9<&-; return 1; }
+  /usr/bin/flock -x -w "$1" -E 75 9
+  case $? in
+    0) return 0 ;;
+    75) exec 9<&-; return 75 ;;
+    *) exec 9<&-; return 1 ;;
+  esac
+}
