@@ -15,6 +15,15 @@
 # says so and leaves without touching it. If an action is running when the
 # update starts, the update waits up to twenty seconds for it.
 #
+# Holding the lock is not enough to know the proxy is at rest: an action whose
+# wait was cut short by its deadline has let go of the lock, but systemd may
+# still be starting or stopping the unit for it. So before deciding anything,
+# and again after stopping the proxy, this script waits until systemd has no
+# job left for the unit and the unit is in a resting state (active, inactive
+# or failed). A unit that is on its way up is then seen as running, stopped
+# for the update and started again afterwards; one on its way down is waited
+# for. If it does not come to rest in time, nothing is touched.
+#
 # The update and the restart are reported separately, at the end and in the
 # exit status:
 #   0  the update went through and the proxy is as it was before
@@ -22,6 +31,7 @@
 #   3  the update went through, but the proxy could not be started again
 #   4  the update failed, and the proxy could not be started again
 #   5  another update or a panel action is running; nothing was touched
+#   6  the proxy was still starting or stopping; nothing was touched
 #   2  wrong arguments
 #
 # Usage: adguard-update [unit]
@@ -59,9 +69,44 @@ esac
 version() { "$cli" --version 9<&- 2>/dev/null | /usr/bin/head -n 1; }
 
 was_active=false
+# Set when the proxy never came to rest, so it was left alone.
+unsettled=false
 # What became of the update: none (not reached), ok, failed, interrupted.
 update=none
 update_code=0
+
+# Asks systemd for the unit's state and for the job it has queued or running
+# for the unit, if any. False if systemd does not answer.
+state=""
+job=""
+read_unit() {
+  local line
+  state=""
+  job=""
+  while IFS= read -r line; do
+    case "$line" in
+      ActiveState=*) state=${line#ActiveState=} ;;
+      Job=*) job=${line#Job=} ;;
+    esac
+  done < <(/usr/bin/systemctl --user show -p ActiveState -p Job -- "$unit" 9<&- 2>/dev/null)
+  [ -n "$state" ]
+}
+
+# Waits up to $1 seconds for the unit to be at rest: no job, and active,
+# inactive or failed rather than on its way to one of them. Leaves the state
+# it came to rest in in `state`.
+settle() {
+  local deadline=$((SECONDS + $1)) told=false
+  while :; do
+    read_unit || return 1
+    case "$state" in
+      active|inactive|failed) [ -n "$job" ] || return 0 ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    [ "$told" = true ] || { echo "Waiting for $unit to finish starting or stopping…"; told=true; }
+    /usr/bin/sleep 0.5 9<&-
+  done
+}
 
 # Started and still running two seconds later: a proxy that starts and dies at
 # once, as a broken update would make it, counts as not started.
@@ -92,15 +137,21 @@ finish() {
     interrupted) echo 'Update: interrupted before it finished.' >&2 ;;
     none) echo 'Update: not started.' >&2 ;;
   esac
+  [ "$unsettled" = false ] || proxy=unsettled
   case "$proxy" in
     running) echo "Proxy: $unit is running again." ;;
     untouched) echo "Proxy: $unit was not running before, so it was left stopped." ;;
+    unsettled)
+      echo "Proxy: $unit was still starting or stopping, so nothing was done to it." >&2
+      echo "       Run the update again once it has settled." >&2
+      ;;
     down)
       echo "Proxy: $unit COULD NOT BE STARTED AGAIN. Ads are not being blocked." >&2
       echo "       Start it yourself: systemctl --user start $unit" >&2
       ;;
   esac
 
+  [ "$proxy" != unsettled ] || exit 6
   if [ "$proxy" = down ]; then
     [ "$update" = ok ] && exit 3
     exit 4
@@ -114,12 +165,17 @@ trap 'exit 1' HUP INT TERM
 
 echo "Installed: $(version)"
 
-if /usr/bin/systemctl --user is-active --quiet -- "$unit" 9<&-; then
+# Longer than systemd's default start and stop timeouts of ninety seconds.
+settle 100 || { unsettled=true; exit 1; }
+
+if [ "$state" = active ]; then
   echo "Stopping $unit (AdGuard does not update while the proxy runs)…"
   # Set before the stop: if the stop fails or is interrupted half way, the
   # proxy is still started again.
   was_active=true
   /usr/bin/systemctl --user stop -- "$unit" 9<&- || { echo "Could not stop $unit" >&2; exit 1; }
+  # Stopped means at rest and not running, not merely that the command returned.
+  settle 30 && [ "$state" != active ] || { echo "Could not stop $unit" >&2; exit 1; }
 fi
 
 echo

@@ -189,7 +189,8 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   the restart separately: exit status 0 means both went well, 1 that the
   update failed and the proxy is back, 3 that the update went through but the
   proxy could not be started again, 4 that both failed, 5 that another update
-  or a panel action was running. A
+  or a panel action was running, 6 that the proxy was still starting or
+  stopping. A
   proxy that starts and stops again within two seconds counts as not started,
   and the terminal then says how to start it yourself.
 - **One thing at a time**: everything the plugin does to the service takes
@@ -202,7 +203,14 @@ bind = SUPER SHIFT, G, exec, omarchy-shell ram.adguard toggleService
   restart the proxy under it: the action waits two seconds, then says AdGuard
   is busy and does nothing. An update started during an action waits up to
   twenty seconds for it. The lock is an `flock` on your runtime directory,
-  `/run/user/<uid>`, found by user id; no lock file is created.
+  `/run/user/<uid>`, found by user id; no lock file is created. An action
+  whose wait is cut short by its deadline lets go of the lock while systemd
+  may still be starting or stopping the service for it, so the update does
+  not go by the lock alone: before it decides anything, and again after it
+  has stopped the proxy, it waits until systemd has no job left for the unit
+  and the unit is at rest. A proxy on its way up is then treated as running;
+  one that does not come to rest within 100 seconds is left alone and the
+  update is not started.
 - **Inputs it trusts**: the `unit` setting is accepted only when it is a plain
   unit name ending in `.service`; otherwise the default is used. Every value
   read back from systemd or AdGuard is matched against a short allowlist or an
